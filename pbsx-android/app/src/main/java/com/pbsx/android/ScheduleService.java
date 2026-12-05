@@ -143,6 +143,9 @@ public final class ScheduleService extends JobService {
                 }
               } catch (Operations.BusyException e) {
                 retry = true;
+              } catch (Operations.TemporaryConnectionException e) {
+                retry = true;
+                Settings.status(this, "Waiting to retry: " + e.getMessage());
               } catch (Exception e) {
                 Settings.status(this, "Scheduled backup failed: " + e.getMessage());
               }

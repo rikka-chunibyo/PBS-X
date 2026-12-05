@@ -72,7 +72,7 @@ fn prefix_name(index: usize, sequence: u64) -> String {
 }
 
 fn read_record(root: &Path, auth: &Authid, token: &str) -> Result<ResumeRecord, Error> {
-    if root.join(MANIFEST_BLOB_NAME.as_ref()).exists() {
+    if root.join(MANIFEST_BLOB_NAME.as_ref()).try_exists()? {
         bail!("cannot resume a completed snapshot");
     }
     let mut raw = Vec::new();
@@ -127,6 +127,17 @@ fn persist_record(root: &Path, record: &ResumeRecord) -> Result<(), Error> {
         let _ = std::fs::remove_file(&temporary);
     }
     result
+}
+
+fn commit_checkpoint(
+    root: &Path,
+    record: &ResumeRecord,
+    sync_chunks: impl FnOnce() -> Result<(), Error>,
+) -> Result<(), Error> {
+    // Flush referenced chunks before publishing the new record. A failed
+    // flush leaves the previously acknowledged slot and sequence intact.
+    sync_chunks()?;
+    persist_record(root, record)
 }
 
 fn checked_prefix(root: &Path, prefix: &ArchivePrefix) -> Result<DynamicIndexReader, Error> {
@@ -366,7 +377,16 @@ impl BackupEnvironment {
                 checksum,
             });
         }
-        persist_record(&root, &record)?;
+        commit_checkpoint(&root, &record, || {
+            self.datastore.try_ensure_sync_level().map_err(|err| {
+                self.log(format!("checkpoint chunk sync failed: {err:#}"));
+                proxmox_router::http_err!(
+                    SERVICE_UNAVAILABLE,
+                    "could not flush the datastore for this checkpoint"
+                )
+                .into()
+            })
+        })?;
         state.resume.as_mut().unwrap().record = Some(record);
         state.resume.as_mut().unwrap().pending_state = None;
         drop(state);
@@ -482,31 +502,35 @@ impl BackupEnvironment {
 mod tests {
     use super::*;
 
-    #[test]
-    fn resume_record_is_bound_to_auth_and_token_and_cannot_name_arbitrary_files()
-    -> Result<(), Error> {
-        let root = tempfile::tempdir()?;
-        let auth: Authid = "family@pbs!phone".parse()?;
-        let token = "a".repeat(64);
-        let mut record = ResumeRecord {
+    fn fixture_record(auth: &Authid, token: &str, sequence: u64) -> Result<ResumeRecord, Error> {
+        Ok(ResumeRecord {
             version: 1,
             auth: auth.to_string(),
-            token_hash: token_hash(&token)?,
-            sequence: 1,
-            state_name: state_name(1),
+            token_hash: token_hash(token)?,
+            sequence,
+            state_name: state_name(sequence),
             state_checksum: [0; 32],
             archives: NAMES
                 .iter()
                 .enumerate()
                 .map(|(i, n)| ArchivePrefix {
                     name: n.to_string(),
-                    prefix: prefix_name(i, 1),
+                    prefix: prefix_name(i, sequence),
                     size: 0,
                     count: 0,
                     checksum: [0; 32],
                 })
                 .collect(),
-        };
+        })
+    }
+
+    #[test]
+    fn resume_record_is_bound_to_auth_and_token_and_cannot_name_arbitrary_files()
+    -> Result<(), Error> {
+        let root = tempfile::tempdir()?;
+        let auth: Authid = "family@pbs!phone".parse()?;
+        let token = "a".repeat(64);
+        let mut record = fixture_record(&auth, &token, 1)?;
         persist_record(root.path(), &record)?;
         assert_eq!(read_record(root.path(), &auth, &token)?.sequence, 1);
         assert!(read_record(root.path(), &auth, &"b".repeat(64)).is_err());
@@ -514,6 +538,25 @@ mod tests {
         record.archives[0].prefix = "../outside.didx".into();
         persist_record(root.path(), &record)?;
         assert!(read_record(root.path(), &auth, &token).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn chunk_sync_failure_preserves_previously_acknowledged_checkpoint() -> Result<(), Error> {
+        let root = tempfile::tempdir()?;
+        let auth: Authid = "family@pbs!phone".parse()?;
+        let token = "a".repeat(64);
+        persist_record(root.path(), &fixture_record(&auth, &token, 1)?)?;
+        let next = fixture_record(&auth, &token, 2)?;
+        let old_bytes = std::fs::read(root.path().join(RECORD))?;
+        let error = commit_checkpoint(root.path(), &next, || bail!("chunk sync failed"));
+        assert_eq!(error.unwrap_err().to_string(), "chunk sync failed");
+        assert_eq!(std::fs::read(root.path().join(RECORD))?, old_bytes);
+        commit_checkpoint(root.path(), &next, || {
+            assert_eq!(read_record(root.path(), &auth, &token)?.sequence, 1);
+            Ok(())
+        })?;
+        assert_eq!(read_record(root.path(), &auth, &token)?.sequence, 2);
         Ok(())
     }
 }

@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -136,6 +137,30 @@ func (e *ProtocolUpgradeError) Error() string {
 	return fmt.Sprintf("upgrade failed: HTTP %d: %s", e.Status, e.Message)
 }
 
+func (e *ProtocolUpgradeError) HTTPStatus() int { return e.Status }
+
+type protocolResponseError struct {
+	status  int
+	message string
+}
+
+func (e *protocolResponseError) Error() string {
+	return fmt.Sprintf("HTTP %d: %s", e.status, e.message)
+}
+
+func (e *protocolResponseError) HTTPStatus() int { return e.status }
+
+// ErrProtocolDisconnected distinguishes a dropped PBS connection from EOF
+// while reading an input file or parsing stored backup data.
+var ErrProtocolDisconnected = errors.New("PBS connection interrupted")
+
+func protocolReadError(action string, err error) error {
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return fmt.Errorf("%s: %w: %w", action, ErrProtocolDisconnected, err)
+	}
+	return fmt.Errorf("%s: %w", action, err)
+}
+
 func dialPBSH2(ctx context.Context, rawURL, datastore, authToken string, cfg BackupConfig, tlsConfig *tls.Config, skipTLS bool, dialer *net.Dialer) (*pbsH2Conn, error) {
 	if cfg.DiscardResume && cfg.ResumeToken == "" {
 		return nil, fmt.Errorf("discard requires a resume token")
@@ -233,7 +258,7 @@ func dialPBSH2(ctx context.Context, rawURL, datastore, authToken string, cfg Bac
 	br := bufio.NewReaderSize(conn, 1<<20)
 	resp, err := http.ReadResponse(br, nil)
 	if err != nil {
-		return nil, fmt.Errorf("read upgrade response: %w", err)
+		return nil, protocolReadError("read upgrade response", err)
 	}
 	if resp.StatusCode != http.StatusSwitchingProtocols {
 		const maxUpgradeError = 16 << 10
@@ -243,7 +268,7 @@ func dialPBSH2(ctx context.Context, rawURL, datastore, authToken string, cfg Bac
 		_ = conn.Close()
 		_ = resp.Body.Close()
 		if err != nil {
-			return nil, fmt.Errorf("read upgrade error response: %w", err)
+			return nil, protocolReadError("read upgrade error response", err)
 		}
 		if len(body) > maxUpgradeError {
 			return nil, fmt.Errorf("upgrade failed: HTTP %d: response too large", resp.StatusCode)
@@ -279,7 +304,7 @@ func dialPBSH2(ctx context.Context, rawURL, datastore, authToken string, cfg Bac
 	for !gotSettings {
 		fr, err := framer.ReadFrame()
 		if err != nil {
-			return nil, fmt.Errorf("read server SETTINGS: %w", err)
+			return nil, protocolReadError("read server SETTINGS", err)
 		}
 		sf, ok := fr.(*http2.SettingsFrame)
 		if !ok {
@@ -442,7 +467,7 @@ func (c *pbsH2Conn) readLoop() {
 	for {
 		frame, err := c.framer.ReadFrame()
 		if err != nil {
-			c.fail(fmt.Errorf("read frame: %w", err))
+			c.fail(protocolReadError("read frame", err))
 			return
 		}
 		c.handleFrame(frame)
@@ -758,7 +783,7 @@ func (c *pbsH2Conn) close() error {
 
 const streamRecvInitial = 1 << 20
 
-var errConnClosed = fmt.Errorf("h2: connection closed")
+var errConnClosed = fmt.Errorf("h2: connection closed: %w", ErrProtocolDisconnected)
 
 // Wait blocks until the response is complete and returns the parsed JSON "data" field.
 func (s *stream) Wait() (json.RawMessage, error) {
@@ -767,7 +792,7 @@ func (s *stream) Wait() (json.RawMessage, error) {
 		return nil, s.err
 	}
 	if s.status >= 400 {
-		return nil, fmt.Errorf("HTTP %d: %s", s.status, s.dataBuf.String())
+		return nil, &protocolResponseError{s.status, s.dataBuf.String()}
 	}
 	if s.dataBuf.Len() == 0 {
 		return nil, nil
@@ -788,7 +813,7 @@ func (s *stream) WaitRaw() ([]byte, error) {
 		return nil, s.err
 	}
 	if s.status >= 400 {
-		return nil, fmt.Errorf("HTTP %d: %s", s.status, s.dataBuf.String())
+		return nil, &protocolResponseError{s.status, s.dataBuf.String()}
 	}
 	return s.dataBuf.Bytes(), nil
 }

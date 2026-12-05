@@ -74,6 +74,36 @@ pub(crate) fn optional_ns_param(param: &Value) -> Result<BackupNamespace, Error>
     }
 }
 
+fn require_discard_target(path: &std::path::Path) -> Result<(), Error> {
+    if !path.try_exists()? {
+        proxmox_router::http_bail!(NOT_FOUND, "incomplete checkpoint does not exist");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn discard_reports_absence_only_for_a_missing_path() -> Result<(), Error> {
+    let root = tempfile::tempdir()?;
+    let missing = root.path().join("missing");
+    let absent = require_discard_target(&missing).unwrap_err();
+    assert_eq!(
+        absent
+            .downcast_ref::<proxmox_router::HttpError>()
+            .unwrap()
+            .code,
+        StatusCode::NOT_FOUND,
+    );
+    std::fs::create_dir(&missing)?;
+    require_discard_target(&missing)?;
+    let looped = root.path().join("loop");
+    std::os::unix::fs::symlink("loop", &looped)?;
+    let error = require_discard_target(&looped).unwrap_err();
+    assert!(error.downcast_ref::<std::io::Error>().is_some());
+    assert!(error.downcast_ref::<proxmox_router::HttpError>().is_none());
+    Ok(())
+}
+
 fn upgrade_to_backup_protocol(
     parts: Parts,
     req_body: Incoming,
@@ -155,7 +185,7 @@ fn upgrade_to_backup_protocol(
             );
         }
 
-        if !datastore.namespace_path(&backup_ns).exists() {
+        if !datastore.namespace_path(&backup_ns).try_exists()? {
             proxmox_router::http_bail!(NOT_FOUND, "namespace not found");
         }
 
@@ -181,11 +211,19 @@ fn upgrade_to_backup_protocol(
         };
 
         // lock backup group to only allow one backup per group at a time
-        let (owner, group_guard) = datastore.create_locked_backup_group(
-            backup_group.backup_ns(),
-            backup_group.as_ref(),
-            &auth_id,
-        )?;
+        let (owner, group_guard) = if discard_resume {
+            let group_path = backup_group.full_group_path();
+            require_discard_target(&group_path)?;
+            let guard = backup_group.lock()?;
+            require_discard_target(&group_path)?;
+            (backup_group.get_owner()?, guard)
+        } else {
+            datastore.create_locked_backup_group(
+                backup_group.backup_ns(),
+                backup_group.as_ref(),
+                &auth_id,
+            )?
+        };
 
         // permission check
         let correct_owner = crate::server::host::check_host_backup_owner(
@@ -201,7 +239,11 @@ fn upgrade_to_backup_protocol(
             bail!("backup owner check failed ({} != {})", auth_id, owner);
         }
 
-        let last_backup = {
+        let last_backup = if discard_resume {
+            // Cancelling an incomplete snapshot depends only on that snapshot,
+            // even if an unrelated previous manifest is unreadable.
+            None
+        } else {
             let info = backup_group.last_backup(true).unwrap_or(None);
             if let Some(info) = info {
                 let (manifest, _) = info.backup_dir.load_manifest()?;
@@ -225,10 +267,12 @@ fn upgrade_to_backup_protocol(
         };
 
         let backup_dir = backup_group.backup_dir(backup_dir_arg.time)?;
-        let resuming_existing = resume_token.is_some() && backup_dir.full_path().exists();
-        if discard_resume && !resuming_existing {
-            proxmox_router::http_bail!(NOT_FOUND, "incomplete checkpoint does not exist");
-        }
+        let resuming_existing = if discard_resume {
+            require_discard_target(&backup_dir.full_path())?;
+            true
+        } else {
+            resume_token.is_some() && backup_dir.full_path().try_exists()?
+        };
 
         let last_guard = if let Some(last) = &last_backup {
             if !resuming_existing && backup_dir.backup_time() <= last.backup_dir.backup_time() {
@@ -245,8 +289,13 @@ fn upgrade_to_backup_protocol(
             None
         };
 
-        let (path, is_new, snap_guard) =
-            datastore.create_locked_backup_dir(backup_dir.backup_ns(), backup_dir.as_ref())?;
+        let (path, is_new, snap_guard) = if discard_resume {
+            let guard = backup_dir.lock()?;
+            require_discard_target(&backup_dir.full_path())?;
+            (backup_dir.relative_path(), false, guard)
+        } else {
+            datastore.create_locked_backup_dir(backup_dir.backup_ns(), backup_dir.as_ref())?
+        };
         if !is_new {
             if let Some(token) = &resume_token {
                 // Authorize before entering a worker: failure must never delete
@@ -538,7 +587,7 @@ fn resume_checkpoint(
         .as_u64()
         .ok_or_else(|| format_err!("invalid checkpoint sequence"))?;
     let expected: Value = serde_json::from_str(required_string_param(&param, "streams")?)?;
-    env.checkpoint_resume(sequence, &expected)
+    proxmox_async::runtime::block_in_place(|| env.checkpoint_resume(sequence, &expected))
 }
 
 const API_METHOD_RESUME_DOWNLOAD: ApiMethod = ApiMethod::new(

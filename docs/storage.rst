@@ -653,7 +653,8 @@ There are some tuning related options for the datastore that are more advanced:
 
   - `filesystem` (default): This triggers a ``syncfs(2)`` after a backup, but before
     the task returns `OK`. This way it is ensured that the written backups
-    are on disk. This is a good balance between speed and consistency.
+    are on disk. PBS-X also syncs before acknowledging a resumable backup
+    checkpoint. This is a good balance between speed and consistency.
     Note that the underlying storage device still needs to protect itself against
     powerloss to flush its internal ephemeral caches to the permanent storage layer.
 

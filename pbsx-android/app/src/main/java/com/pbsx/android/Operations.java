@@ -52,6 +52,27 @@ final class Operations {
     }
   }
 
+  static final class TemporaryConnectionException extends Exception {
+    TemporaryConnectionException(String message) {
+      super(message);
+    }
+
+    TemporaryConnectionException(String message, Exception cause) {
+      super(message, cause);
+    }
+  }
+
+  static TemporaryConnectionException temporaryConnectionFailure(Exception failure) {
+    if (failure instanceof TemporaryConnectionException)
+      return (TemporaryConnectionException) failure;
+    // The binding exposes Go errors as text. Only the Go transport classifier adds this prefix.
+    String prefix = "PBSX_TEMPORARY_CONNECTION: ";
+    String message = failure.getMessage();
+    return message != null && message.startsWith(prefix)
+        ? new TemporaryConnectionException(message.substring(prefix.length()), failure)
+        : null;
+  }
+
   static final class Cancellation {
     private final java.util.concurrent.atomic.AtomicInteger mode =
         new java.util.concurrent.atomic.AtomicInteger();
@@ -141,10 +162,10 @@ final class Operations {
     ConnectivityManager manager = context.getSystemService(ConnectivityManager.class);
     final Network network = wifiOnly ? manager.getActiveNetwork() : null;
     if (wifiOnly) {
-      if (network == null) throw new Exception("Wi-Fi connection was lost");
+      if (network == null) throw new TemporaryConnectionException("Wi-Fi connection was lost");
       NetworkCapabilities caps = manager.getNetworkCapabilities(network);
       if (caps == null || !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI))
-        throw new Exception("Wi-Fi connection was lost");
+        throw new TemporaryConnectionException("Wi-Fi connection was lost");
     }
     client.setSocketBinder(
         fd -> {
@@ -169,9 +190,10 @@ final class Operations {
     ConnectivityManager manager = c.getSystemService(ConnectivityManager.class);
     NetworkCapabilities caps = manager.getNetworkCapabilities(manager.getActiveNetwork());
     if (caps == null || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET))
-      throw new Exception("No network connection");
+      throw new TemporaryConnectionException("No network connection");
     if (wifiOnly && !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI))
-      throw new Exception("Wi-Fi-only is enabled; connect to Wi-Fi or change Settings");
+      throw new TemporaryConnectionException(
+          "Wi-Fi-only is enabled; connect to Wi-Fi or change Settings");
   }
 
   static String run(
@@ -451,14 +473,17 @@ final class Operations {
         return finishBackup(context, job, runId, pending, backup);
       }
     } catch (Exception e) {
+      TemporaryConnectionException temporary =
+          destination == null && !cancellation.cancelled() ? temporaryConnectionFailure(e) : null;
       if (destination == null && pending != null) {
         if (cancellation.cancelled()) {
           try {
             return cancelPending(context, pending, job.wifi);
           } catch (Exception cleanup) {
+            TemporaryConnectionException connection = temporaryConnectionFailure(cleanup);
             String message =
                 "Cancellation pending: "
-                    + cleanup.getMessage()
+                    + (connection == null ? cleanup : connection).getMessage()
                     + ". Recovery information was kept; retry Cancel when connected.";
             hold(context, pending, false, "cancelling", message);
             throw new Exception(message, cleanup);
@@ -468,6 +493,7 @@ final class Operations {
           hold(context, pending, cancellation.automatic, "paused", cancellation.reason);
           return cancellation.reason;
         }
+        if (temporary != null) return keepBackupForRetry(context, pending, cancellation, temporary);
         hold(
             context,
             pending,
@@ -475,7 +501,14 @@ final class Operations {
             "failed",
             e.getMessage() == null ? "Backup failed; saved checkpoint retained" : e.getMessage());
       } else if (runId != null)
-        record(context, runId, false, e.getMessage() == null ? "Operation failed" : e.getMessage());
+        record(
+            context,
+            runId,
+            false,
+            temporary != null
+                ? temporary.getMessage()
+                : (e.getMessage() == null ? "Operation failed" : e.getMessage()));
+      if (temporary != null) throw temporary;
       throw e;
     } finally {
       if (callback != null)
@@ -490,6 +523,19 @@ final class Operations {
       activeRunId = "";
       running.set(false);
     }
+  }
+
+  static String keepBackupForRetry(
+      Context c, JSONObject run, Cancellation cancellation, TemporaryConnectionException failure)
+      throws Exception {
+    // A failed cleanup can be retried, but must not turn a terminal task into
+    // a resumable backup.
+    if (!PendingBackups.canResume(run)) throw failure;
+    String message =
+        (cancellation.scheduled ? "Waiting to retry: " : "Paused: ") + failure.getMessage();
+    cancellation.pause(message, cancellation.scheduled);
+    hold(c, run, cancellation.automatic, "paused", cancellation.reason);
+    return cancellation.reason;
   }
 
   static String deviceIdentity(Context c) throws Exception {
@@ -583,8 +629,10 @@ final class Operations {
       try {
         return cancelPending(c, run, job.wifi);
       } catch (Exception e) {
-        hold(c, run, false, "cancelling", "Cancellation pending: " + e.getMessage());
-        throw e;
+        TemporaryConnectionException temporary = temporaryConnectionFailure(e);
+        Exception failure = temporary == null ? e : temporary;
+        hold(c, run, false, "cancelling", "Cancellation pending: " + failure.getMessage());
+        throw failure;
       }
     } finally {
       running.set(false);

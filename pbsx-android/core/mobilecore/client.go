@@ -77,8 +77,13 @@ type Client struct {
 type responseError struct{ status int }
 
 func (e *responseError) Error() string {
+	if isTemporaryHTTPStatus(e.status) {
+		return fmt.Sprintf("PBS is temporarily unavailable (HTTP %d)", e.status)
+	}
 	return fmt.Sprintf("PBS request failed (%d); check credentials and datastore/namespace permissions", e.status)
 }
+
+func (e *responseError) HTTPStatus() int { return e.status }
 
 // SocketBinder binds an unconnected TCP socket to the selected Android network.
 // Java must duplicate the borrowed descriptor, bind it, then close the duplicate.
@@ -235,11 +240,17 @@ func (c *Client) request(ctx context.Context, method, endpoint string, body []by
 	client := &http.Client{Transport: tr, Timeout: 45 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("server redirect refused") }}
 	response, err := client.Do(req)
 	if err != nil {
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return nil, fmt.Errorf("%w: %w", backupproxy.ErrProtocolDisconnected, err)
+		}
 		return nil, err
 	}
 	defer response.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(response.Body, (16<<20)+1))
 	if err != nil {
+		if errors.Is(err, io.ErrUnexpectedEOF) {
+			return nil, fmt.Errorf("%w: %w", backupproxy.ErrProtocolDisconnected, err)
+		}
 		return nil, err
 	}
 	if len(raw) > 16<<20 {

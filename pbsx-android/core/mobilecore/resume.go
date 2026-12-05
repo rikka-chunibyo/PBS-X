@@ -114,7 +114,8 @@ func (c *Client) checkedRun(raw, source string) (*backupRun, error) {
 
 // NewBackupRun allocates the original snapshot identity once. Save its result
 // durably before preparing exports or starting BackupGroupResumable.
-func (c *Client) NewBackupRun(store, namespace, backupID, jobID, jobName, sourceIdentity string) (string, error) {
+func (c *Client) NewBackupRun(store, namespace, backupID, jobID, jobName, sourceIdentity string) (_ string, err error) {
+	defer markTemporaryBackupError(&err)
 	if _, err := c.pbsConfig(store, namespace); err != nil {
 		return "", err
 	}
@@ -253,7 +254,8 @@ func runResult(run *backupRun, paused bool, warning string) (string, error) {
 
 // CompletedBackupRun checks an uncertain final response before Android opens
 // source folders or regenerates exports. Empty means the run remains unfinished.
-func (c *Client) CompletedBackupRun(raw, source string) (string, error) {
+func (c *Client) CompletedBackupRun(raw, source string) (_ string, err error) {
+	defer markTemporaryBackupError(&err)
 	run, err := c.checkedRun(raw, source)
 	if err != nil {
 		return "", err
@@ -290,7 +292,8 @@ func (c *Client) Pause() {
 }
 func (c *Client) pauseRequested() bool { c.mu.Lock(); defer c.mu.Unlock(); return c.control == 1 }
 
-func (c *Client) BackupGroupResumable(raw, source string, docs Documents, journal ResumeJournal, progress Progress) (string, error) {
+func (c *Client) BackupGroupResumable(raw, source string, docs Documents, journal ResumeJournal, progress Progress) (_ string, err error) {
+	defer markTemporaryBackupError(&err)
 	run, err := c.checkedRun(raw, source)
 	if err != nil {
 		return "", err
@@ -396,7 +399,8 @@ func (c *Client) BackupGroupResumable(raw, source string, docs Documents, journa
 
 // DiscardBackupRun never deletes a completed snapshot. It confirms server cleanup
 // before the caller may erase the local descriptor and its recovery secret.
-func (c *Client) DiscardBackupRun(raw, source string) error {
+func (c *Client) DiscardBackupRun(raw, source string) (err error) {
+	defer markTemporaryBackupError(&err)
 	run, err := c.checkedRun(raw, source)
 	if err != nil {
 		return err

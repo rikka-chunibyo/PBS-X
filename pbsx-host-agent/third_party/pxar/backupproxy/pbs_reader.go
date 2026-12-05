@@ -231,13 +231,13 @@ func dialPBSReaderH2(ctx context.Context, cfg PBSConfig, backupType, backupID st
 	resp, err := http.ReadResponse(br, nil)
 	if err != nil {
 		conn.Close()
-		return nil, fmt.Errorf("read upgrade response: %w", err)
+		return nil, protocolReadError("read upgrade response", err)
 	}
 	if resp.StatusCode != http.StatusSwitchingProtocols {
 		body, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
 		conn.Close()
-		return nil, fmt.Errorf("upgrade failed: HTTP %d: %s", resp.StatusCode, body)
+		return nil, &ProtocolUpgradeError{Status: resp.StatusCode, Message: string(body)}
 	}
 	resp.Body.Close()
 
@@ -462,7 +462,7 @@ func (c *pbsReaderConn) readBinaryResponse(streamID uint32) ([]byte, error) {
 			if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
 				return nil, fmt.Errorf("timeout reading response for stream %d: %w", streamID, err)
 			}
-			return nil, fmt.Errorf("read frame: %w", err)
+			return nil, protocolReadError("read frame", err)
 		}
 
 		switch f := frame.(type) {
@@ -583,7 +583,7 @@ func (c *pbsReaderConn) readBinaryResponse(streamID uint32) ([]byte, error) {
 	}
 
 	if status >= 400 {
-		return nil, fmt.Errorf("HTTP %d: %s", status, dataBuf.String())
+		return nil, &protocolResponseError{status, dataBuf.String()}
 	}
 
 	return dataBuf.Bytes(), nil

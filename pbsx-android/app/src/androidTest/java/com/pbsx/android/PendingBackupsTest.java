@@ -73,6 +73,50 @@ public class PendingBackupsTest {
   }
 
   @Test
+  public void temporaryConnectionFailureKeepsTheSameResumableRun() throws Exception {
+    Context c = isolated();
+    try {
+      JSONObject task = run(c);
+      String jobId = task.getJSONObject("job").getString("id");
+      long occurrence = System.currentTimeMillis();
+      task.put("state", "running").put("occurrence", occurrence);
+      PendingBackups.put(c, task);
+      Operations.TemporaryConnectionException connection =
+          Operations.temporaryConnectionFailure(
+              new Exception(
+                  "PBSX_TEMPORARY_CONNECTION: PBS is temporarily unavailable (HTTP 503)"));
+      assertNotNull(connection);
+      assertNull(Operations.temporaryConnectionFailure(new Exception("Permission refused")));
+      for (boolean scheduled : new boolean[] {true, false}) {
+        Operations.Cancellation cancel = new Operations.Cancellation();
+        cancel.scheduled = scheduled;
+        Operations.keepBackupForRetry(c, task, cancel, connection);
+        assertTrue(cancel.paused());
+        PendingBackups.forgetCache();
+        JSONObject saved = PendingBackups.get(c, jobId);
+        assertTrue(PendingBackups.canResume(saved));
+        assertEquals("paused", saved.getString("state"));
+        assertEquals(task.getString("descriptor"), saved.getString("descriptor"));
+        assertEquals(task.getString("history"), saved.getString("history"));
+        assertEquals(occurrence, saved.getLong("occurrence"));
+        assertEquals(scheduled, saved.getBoolean("automatic"));
+        assertEquals("paused", JobStore.history(c).getJSONObject(0).getString("state"));
+      }
+      task.put("state", "cancelling");
+      PendingBackups.put(c, task);
+      try {
+        Operations.keepBackupForRetry(c, task, new Operations.Cancellation(), connection);
+        fail("An interrupted discard became a resumable backup");
+      } catch (Operations.TemporaryConnectionException expected) {
+        assertEquals("cancelling", PendingBackups.get(c, jobId).getString("state"));
+      }
+    } finally {
+      ExportCache.remove(c.getFilesDir());
+      PendingBackups.forgetCache();
+    }
+  }
+
+  @Test
   public void scheduleRefreshDoesNotReplaceTheJobWhenItsTaskGetsACheckpoint() throws Exception {
     Context c = isolated();
     JSONObject task = run(c);
