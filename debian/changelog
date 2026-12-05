@@ -1,3 +1,11 @@
+rust-proxmox-backup (4.2.9-1+pbsx4) trixie; urgency=medium
+
+  * Flush datastore chunks before acknowledging a resumable checkpoint.
+  * Resolve checkpoint cancellation against the exact existing snapshot and
+    distinguish missing paths from filesystem failures.
+
+ -- PBS-X Developers <pbsx@localhost>  Sat, 05 Dec 2026 00:00:00 -0500
+
 rust-proxmox-backup (4.2.9-1+pbsx3) trixie; urgency=medium
 
   * Add authenticated same-snapshot checkpoints for Android backup pause/resume.
