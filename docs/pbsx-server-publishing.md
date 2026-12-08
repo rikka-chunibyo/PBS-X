@@ -53,8 +53,11 @@ mirror if a quota prevented the optional artifact upload), and checks its checks
 embedded manifest, version, package hashes and clean build provenance.
 
 Only then does publication upload and verify GitHub assets and transfer the
-bundle over the existing trusted SSH connection. Updated publication helpers
-are backed up privately and installed atomically when their source changes.
+bundle over the existing trusted SSH connection. Each attempt uploads to a
+new private directory. The repository verifies the transferred bytes before
+promoting them under its publication lock, so a failed transfer cannot damage
+the staged files needed to recover an earlier attempt. Updated publication
+helpers are backed up privately and installed atomically when their source changes.
 Signing keys remain on the repository container.
 
 ## Stable activation and retries

@@ -137,11 +137,13 @@ EOF
         publish_release "$2" "$3"
         ;;
     refresh)
-        if [[ -f $state/iso-publication-pending && ! -L $state/iso-publication-pending ]]; then
+        pending=$state/iso-publication-pending
+        if [[ -e $pending || -L $pending ]]; then
+            [[ -f $pending && ! -L $pending ]] || { echo 'Invalid pending APT/ISO publication marker' >&2; exit 1; }
             # A crash may have interrupted includedeb before its complete set
             # was exported. Finish the validated transaction before renewing
             # indexes, rather than exposing a partial package family.
-            publish_release trixie "$(cat "$state/iso-publication-pending")"
+            publish_release trixie "$(cat "$pending")"
         fi
         repo --export=force export
         repo check

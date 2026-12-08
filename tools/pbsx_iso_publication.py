@@ -193,6 +193,45 @@ def sync_directory(path):
         os.close(fd)
 
 
+def stage_upload(upload, bundle, checksum_digest):
+    """Verify a private upload before promoting it under the publication lock."""
+    checksums = upload/'SHA256SUMS'
+    regular(checksums)
+    if checksums.stat().st_size > 8192 or digest(checksums) != checksum_digest:
+        raise ValueError('uploaded checksum manifest differs from prepared release')
+    files = {}
+    for line in checksums.read_text().splitlines():
+        record = re.fullmatch(r'([a-f0-9]{64})  ([A-Za-z0-9][A-Za-z0-9.+_-]*)', line)
+        if not record:
+            raise ValueError('invalid uploaded checksum entry')
+        checksum, name = record.groups()
+        if name in files or (name not in PUBLIC_FILES and not name.endswith('.deb')):
+            raise ValueError('unexpected file in server release upload')
+        files[name] = checksum
+    if not set(PUBLIC_FILES).issubset(files) or len(files) != len(PUBLIC_FILES) + len(PACKAGES):
+        raise ValueError('incomplete server release upload')
+    files['SHA256SUMS'] = checksum_digest
+    for name, checksum in files.items():
+        path = upload/name
+        regular(path)
+        if digest(path) != checksum:
+            raise ValueError('uploaded release checksum mismatch: '+name)
+        with path.open('rb') as stream:
+            os.fsync(stream.fileno())
+    if bundle.is_symlink():
+        raise ValueError('unsafe server release staging path')
+    bundle.mkdir(mode=0o700, exist_ok=True)
+    existing_checksums = bundle/'SHA256SUMS'
+    if os.path.lexists(existing_checksums):
+        regular(existing_checksums)
+        if digest(existing_checksums) != checksum_digest:
+            raise ValueError('another bundle already uses this release identity')
+    for name in files:
+        os.replace(upload/name, bundle/name)
+    sync_directory(bundle)
+    sync_directory(bundle.parent)
+
+
 def check_pending(path, bundle):
     if os.path.lexists(path):
         regular(path)
@@ -273,12 +312,14 @@ def prepare(bundle, public, inspector=inspect_image):
                     os.fsync(stream.fileno())
             if digest(work/IMAGE) != data['image_sha256']:
                 raise ValueError('ISO changed during public staging')
-            (work/'index.html').write_text('<!doctype html><meta charset="utf-8"><title>PBS-X offline ISO</title><h1>PBS-X '+html.escape(data['version'])+'</h1><p><a href="'+IMAGE+'">Download offline ISO</a> · <a href="'+IMAGE+'.sha256">SHA256</a> · <a href="pbsx-offline-amd64.manifest.json">Build details</a></p>\n')
-            (work/'index.html').chmod(0o644)
+            atomic_text(work/'index.html', '<!doctype html><meta charset="utf-8"><title>PBS-X offline ISO</title><h1>PBS-X '+html.escape(data['version'])+'</h1><p><a href="'+IMAGE+'">Download offline ISO</a> · <a href="'+IMAGE+'.sha256">SHA256</a> · <a href="pbsx-offline-amd64.manifest.json">Build details</a></p>\n')
             work.chmod(0o755)
             sync_directory(work)
             os.rename(work, destination)
-            sync_directory(destination.parent)
+    # Repeat parent barriers on retry, including after a failed sync following
+    # the completed directory rename. APT must not change before these succeed.
+    for path in (destination.parent, directory, public):
+        sync_directory(path)
     return data
 
 
@@ -363,8 +404,8 @@ if __name__ == '__main__':
             if os.geteuid() != 0 or socket.gethostname() != 'pbs-x-apt' or args.bundle.is_symlink() or args.bundle.resolve().parent != allowed or args.public != Path('/srv/pbs-x-apt/public'):
                 raise ValueError('ISO activation requires a private repository-host server staging directory')
             pending = Path('/var/lib/pbs-x-apt/release/iso-publication-pending')
+            check_pending(pending, args.bundle)
             if args.command == 'prepare':
-                check_pending(pending, args.bundle)
                 result = prepare(args.bundle, args.public)
                 atomic_text(pending, str(args.bundle.resolve())+'\n', 0o600)
             else:

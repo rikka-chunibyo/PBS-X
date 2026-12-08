@@ -193,30 +193,85 @@ def prepare(args):
     print('Prepared matching APT/ISO release:', args.output, flush=True)
 
 
-def install_helpers(host, options, staging):
-    run(['scp', *options, ROOT/'tools/pbsx_iso_publication.py', ROOT/'tools/pbsx-apt-repository.sh', host+':'+staging+'/'])
-    script = '''import hashlib,os,shutil,socket,sys,tempfile
+def publish_to_repository(host, options, tag, files):
+    incoming = '/srv/pbs-x-apt/incoming/server'
+    upload = run(['ssh', *options, host, 'mkdir -p -m 700 '+incoming+
+                  ' && mktemp -d '+incoming+'/.upload-XXXXXXXXXX']).strip()
+    if not re.fullmatch(re.escape(incoming)+r'/\.upload-[A-Za-z0-9]{10}', upload):
+        raise ValueError('invalid remote upload directory')
+    helpers = [ROOT/'tools/pbsx_iso_publication.py', ROOT/'tools/pbsx-apt-repository.sh']
+    checksums = next(path for path in files if path.name == 'SHA256SUMS')
+    script = '''import fcntl
+import hashlib
+import os
+import runpy
+import shutil
+import socket
+import subprocess
+import sys
 from pathlib import Path
-assert os.geteuid()==0 and socket.gethostname()=='pbs-x-apt'
-stage=Path(sys.argv[1]);assert stage.resolve().parent==Path('/srv/pbs-x-apt/incoming/server')
-backup=Path('/var/lib/pbs-x-apt/release/backups')/('iso-helpers-'+stage.name)
-backup.mkdir(mode=0o700,exist_ok=True)
-for source,target in [(stage/'pbsx_iso_publication.py',Path('/usr/local/libexec/pbsx-iso-publication.py')),(stage/'pbsx-apt-repository.sh',Path('/usr/local/sbin/pbsx-apt-repository'))]:
-    assert source.is_file() and not source.is_symlink() and not target.is_symlink()
-    if target.exists() and source.read_bytes()==target.read_bytes():continue
-    if target.exists():
-        saved=backup/(target.name+'.'+hashlib.sha256(target.read_bytes()).hexdigest()[:16])
-        if not saved.exists():shutil.copy2(target,saved);saved.chmod(0o600)
-    target.parent.mkdir(parents=True,exist_ok=True)
-    fd,name=tempfile.mkstemp(prefix='.pbsx-',dir=target.parent)
-    try:
-        with os.fdopen(fd,'wb') as out:
-            out.write(source.read_bytes());out.flush();os.fchmod(out.fileno(),0o755);os.fsync(out.fileno())
-        os.replace(name,target)
-    finally:Path(name).unlink(missing_ok=True)
-print('Verified publication helpers installed; previous versions retained privately')
+
+assert os.geteuid() == 0 and socket.gethostname() == 'pbs-x-apt'
+os.umask(0o077)
+upload = Path(sys.argv[1])
+stage = upload.parent / sys.argv[2]
+state = Path('/var/lib/pbs-x-apt/release')
+iso_helper = upload / 'pbsx_iso_publication.py'
+repo_helper = upload / 'pbsx-apt-repository.sh'
+assert upload.resolve() == upload and stage.parent == Path('/srv/pbs-x-apt/incoming/server')
+for source, checksum in zip((iso_helper, repo_helper), sys.argv[4:6], strict=True):
+    assert source.is_file() and not source.is_symlink()
+    assert hashlib.sha256(source.read_bytes()).hexdigest() == checksum
+
+publication = runpy.run_path(str(iso_helper))
+shell = Path('/usr/local/sbin/pbsx-apt-repository')
+installed_iso = Path('/usr/local/libexec/pbsx-iso-publication.py')
+backup = state / 'backups' / ('iso-helpers-' + stage.name)
+pending = state / 'iso-publication-pending'
+
+# Serialize the remote publish call and cleanup with other uploads. The inner
+# lock coordinates promotion and helper updates with the daily refresh.
+with (state / 'server-upload.lock').open('a') as uploads:
+    fcntl.flock(uploads, fcntl.LOCK_EX)
+    with (state / 'publication.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        publication['check_pending'](pending, stage)
+        publication['stage_upload'](upload, stage, sys.argv[3])
+        backup.mkdir(mode=0o700, exist_ok=True)
+        for source, target in [(iso_helper, installed_iso), (repo_helper, shell)]:
+            assert not target.is_symlink()
+            content = source.read_text()
+            if target.exists():
+                previous = target.read_text()
+                if content == previous:
+                    continue
+                suffix = hashlib.sha256(previous.encode()).hexdigest()[:16]
+                saved = backup / (target.name + '.' + suffix)
+                if not saved.exists():
+                    shutil.copy2(target, saved)
+                    saved.chmod(0o600)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            publication['atomic_text'](target, content, 0o755)
+
+    print('Verified upload staged; publication helpers checked', flush=True)
+    subprocess.run([str(shell), 'publish', 'trixie', str(stage)], check=True)
+
+    with (state / 'publication.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not os.path.lexists(pending):
+            (stage / publication['IMAGE']).unlink(missing_ok=True)
+            publication['sync_directory'](stage)
 '''
-    print(run(['ssh', *options, host, shlex.join(['python3', '-', staging])], input=script).strip(), flush=True)
+    try:
+        run(['scp', *options, *files, *helpers, host+':'+upload+'/'])
+        command = ['python3', '-', upload, tag, publication.digest(checksums),
+                   *(publication.digest(path) for path in helpers)]
+        print(run(['ssh', *options, host, shlex.join(command)], input=script).strip(), flush=True)
+    finally:
+        try:
+            run(['ssh', *options, host, shlex.join(['rm', '-rf', '--', upload])])
+        except subprocess.CalledProcessError:
+            print('Could not remove the private upload directory: '+upload, flush=True)
 
 
 def publish(args):
@@ -243,20 +298,13 @@ def publish(args):
         options += ['-o', 'IdentitiesOnly=yes', '-i', str(args.identity.resolve())]
     if args.known_hosts:
         options += ['-o', 'UserKnownHostsFile='+str(args.known_hosts.resolve())]
-    staging = '/srv/pbs-x-apt/incoming/server/'+data['release_id']
-    run(['ssh', *options, args.host, shlex.join(['install', '-d', '-m', '0700', staging])])
     print('Staging verified matching APT packages and ISO...', flush=True)
-    run(['scp', *options, *files, args.host+':'+staging+'/'])
-    install_helpers(args.host, options, staging)
-    print(run(['ssh', *options, args.host, shlex.join(['/usr/local/sbin/pbsx-apt-repository', 'publish', 'trixie', staging])]).strip(), flush=True)
+    publish_to_repository(args.host, options, data['release_id'], files)
     with tempfile.TemporaryDirectory(prefix='pbsx-iso-notes-') as directory:
         notes = Path(directory)/'notes.md'
         notes.write_text('PBS-X '+data['version']+' offline installer (repository support '+data['repository_version']+').\n\nNormal APT and the current ISO contain the same verified PBS-X package set. Install without Internet; the configured signed repository supplies later updates.\n\nDownloads: https://pbsx.rikka.ca/iso/latest/\n\nVerified native image build: https://github.com/'+repository+'/actions/runs/'+str(data['ci_run_id'])+'\n\nSHA256SUMS, ISO manifest and iso-publication.json record integrity and exact provenance. Previous versioned images remain available.\n')
         run(['gh', 'release', 'edit', data['release_id'], '--repo', repository,
              '--title', 'PBS-X '+data['version']+' offline installer', '--notes-file', notes])
-    # The immutable public image and verified GitHub asset are the retained
-    # copies. Drop only this consumed private transfer cache, not old releases.
-    run(['ssh', *options, args.host, shlex.join(['rm', '--', staging+'/'+publication.IMAGE])])
     print('Published stable APT and ISO: https://pbsx.rikka.ca/iso/latest/', flush=True)
     print('GitHub: https://github.com/'+repository+'/releases/tag/'+data['release_id'], flush=True)
 

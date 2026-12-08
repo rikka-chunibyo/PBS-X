@@ -113,6 +113,48 @@ class IsoPublicationTests(unittest.TestCase):
             pub.check_pending(pending, second)
         self.assertEqual(pending.read_text(), str(first.resolve())+'\n')
 
+    def test_upload_never_replaces_a_recoverable_bundle_with_partial_bytes(self):
+        stage = self.bundle('release')
+        files = (*pub.PUBLIC_FILES, *(path.name for path in sorted(stage.glob('*.deb'))))
+        checksums = stage/'SHA256SUMS'
+        checksums.write_text(''.join(f'{pub.digest(stage/name)}  {name}\n' for name in files))
+        digest = pub.digest(checksums)
+        upload = self.root/'upload'
+        shutil.copytree(stage, upload)
+        original = (stage/pub.IMAGE).read_bytes()
+        (upload/pub.IMAGE).write_bytes(b'interrupted')
+
+        with self.assertRaisesRegex(ValueError, 'uploaded release checksum mismatch'):
+            pub.stage_upload(upload, stage, digest)
+        self.assertEqual((stage/pub.IMAGE).read_bytes(), original)
+        self.assertEqual(pub.digest(checksums), digest)
+
+        (upload/pub.IMAGE).write_bytes(original)
+        (stage/pub.IMAGE).unlink()  # The previous publication consumed its transfer copy.
+        pub.stage_upload(upload, stage, digest)
+        self.assertEqual((stage/pub.IMAGE).read_bytes(), original)
+        self.assertEqual(pub.digest(checksums), digest)
+
+    def test_retry_repeats_public_staging_barriers_after_rename(self):
+        bundle = self.bundle()
+        parent = self.public/'iso/releases'
+        sync_directory = pub.sync_directory
+
+        def fail_parent(path):
+            if path == parent:
+                raise OSError('simulated release directory sync failure')
+            return sync_directory(path)
+
+        with patch.object(pub, 'sync_directory', side_effect=fail_parent):
+            with self.assertRaisesRegex(OSError, 'release directory sync'):
+                pub.prepare(bundle, self.public, self.inspect)
+        self.assertTrue((parent/'release'/pub.IMAGE).exists())
+        self.assertFalse((self.public/'iso/latest').exists())
+        with patch.object(pub, 'sync_directory', wraps=sync_directory) as sync:
+            pub.prepare(bundle, self.public, self.inspect)
+        self.assertEqual([call.args[0] for call in sync.call_args_list],
+                         [parent, self.public/'iso', self.public])
+
     def test_missing_or_corrupted_image_cannot_change_latest(self):
         old = self.bundle('old', version='4.2.9-1+pbsx1')
         self.active(old)
@@ -324,6 +366,19 @@ class IsoPublicationTests(unittest.TestCase):
 
 
 class HostedBuildChecks(unittest.TestCase):
+    def test_interrupted_ssh_transfer_stays_in_unique_upload_directory(self):
+        parent = '/srv/pbs-x-apt/incoming/server'
+        upload = parent+'/.upload-a0B1c2D3e4'
+        files = [Path('/prepared/SHA256SUMS'), Path('/prepared')/pub.IMAGE]
+        failure = subprocess.CalledProcessError(1, 'scp')
+        with patch.object(publisher, 'run', side_effect=[upload+'\n', failure, '']) as run:
+            with self.assertRaises(subprocess.CalledProcessError):
+                publisher.publish_to_repository('repo', [], 'release', files)
+        start, transfer, cleanup = [call.args[0] for call in run.call_args_list]
+        self.assertIn('mktemp -d '+parent+'/.upload-', start[-1])
+        self.assertEqual(transfer[-1], 'repo:'+upload+'/')
+        self.assertEqual(cleanup[-1], 'rm -rf -- '+upload)
+
     def test_wrong_source_repository_workflow_or_conclusion_is_rejected(self):
         good = {'conclusion': 'success', 'path': '.github/workflows/iso.yml', 'event': 'workflow_dispatch',
                 'head_sha': 'a'*40, 'head_repository': {'full_name': 'org/repo'}}
