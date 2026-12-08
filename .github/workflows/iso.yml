@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - 'packaging/iso/**'
+      - 'packaging/pbsx-repository/**'
       - 'tools/pbsx_iso.py'
       - 'tools/build-pbsx-iso.py'
       - 'tools/fetch-pbsx-iso-release.py'
@@ -18,6 +19,7 @@ on:
   push:
     paths:
       - 'packaging/iso/**'
+      - 'packaging/pbsx-repository/**'
       - 'tools/pbsx_iso.py'
       - 'tools/build-pbsx-iso.py'
       - 'tools/fetch-pbsx-iso-release.py'

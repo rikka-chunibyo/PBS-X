@@ -2,7 +2,7 @@
 
 The public repository is `https://pbsx.rikka.ca/apt`, suite `trixie`, component
 `main`, for Debian 13 amd64. It currently serves the tested
-`4.2.9-1+pbsx4` server/client/file-restore build and `pbsx-repository` 1.0.4.
+`4.2.9-1+pbsx4` server/client/file-restore build and `pbsx-repository` 1.0.5.
 Nginx Proxy Manager terminates public HTTPS and forwards it over HTTP to the
 repository container.
 The [server update validation](server-pbsx2-publication.md) records the tested
@@ -73,9 +73,10 @@ failure aborts the update and restarts the previously active services. Pending
 offline-device commands are retained.
 
 An interrupted transaction leaves a restart marker in `/run`. A recovery timer
-checks each minute and resumes services once actual APT/dpkg locks are free.
-It does not roll packages or configuration back. A failed package operation can
-still require normal APT repair:
+checks each minute and resumes services once the APT/dpkg locks are free and
+the installed PBS packages are configured. A failed repair preflight retains
+the previous recovery marker and archive. The timer only handles service
+restarts. Finish incomplete package configuration with normal APT repair:
 
 ```sh
 sudo apt --fix-broken install

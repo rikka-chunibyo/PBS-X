@@ -118,21 +118,43 @@ def read_state():
     return data
 
 
+def write_state(data):
+    descriptor, name = tempfile.mkstemp(prefix='.pbsx-update-', dir=STATE.parent)
+    try:
+        with os.fdopen(descriptor, 'w') as out:
+            json.dump(data, out)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(name, STATE)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
 def resume():
     if not STATE.exists():
         return
     state = read_state()
-    removing = False
-    if state.get('remove-server', False):
-        status = run(['dpkg-query', '-W', '-f=${db:Status-Status}', 'proxmox-backup-server'], False)
-        removing = status.returncode != 0 or status.stdout in ('not-installed', 'config-files')
-    if state['units'] and not removing:
-        run(['systemctl', 'start', *state['units']])
-        for unit in state['units']:
-            if not active(unit):
-                raise RuntimeError(f'{unit} did not restart; inspect {state["backup"]}')
+    if state['units']:
+        inventory = run(['dpkg-query', '-W', '-f=${Package}\\t${db:Status-Status}\\n']).stdout
+        statuses = dict(line.split('\t', 1) for line in inventory.splitlines())
+        absent = {'not-installed', 'config-files'}
+        settled = absent | {'installed'}
+        server = statuses.get('proxmox-backup-server', 'not-installed')
+        removed = state.get('remove-server', False) and server in absent
+        if not removed:
+            unfinished = sorted(name for name in PACKAGES if statuses.get(name, 'not-installed') not in settled)
+            if server != 'installed' or unfinished:
+                packages = ', '.join(unfinished or ['proxmox-backup-server'])
+                raise RuntimeError(f'PBS-X still needs package repair ({packages}); restart state retained')
+            run(['systemctl', 'start', *state['units']])
+            for unit in state['units']:
+                if not active(unit):
+                    raise RuntimeError(f'{unit} did not restart; inspect {state["backup"]}')
     STATE.unlink()
-    print(f'PBS-X services restored; protected pre-update state: {state["backup"]}', flush=True)
+    if state.get('backup-complete', True):
+        print(f'PBS-X update recovery complete; protected pre-update state: {state["backup"]}', flush=True)
+    else:
+        print('PBS-X update preflight aborted before the archive was committed', flush=True)
 
 
 def prepare(changed):
@@ -159,15 +181,10 @@ def prepare_locked(changed, pending):
     (backup/'installed-packages.tsv').write_text(run(['dpkg-query', '-W', '-f=${Package}\t${Version}\n']).stdout)
     data = {'version': 1, 'units': units, 'backup': str(backup), 'packages': sorted(changed),
             'remove-server': changed.get('proxmox-backup-server') == '**REMOVE**'}
-    descriptor, name = tempfile.mkstemp(prefix='.pbsx-update-', dir=STATE.parent)
-    try:
-        with os.fdopen(descriptor, 'w') as out:
-            json.dump(data, out)
-            out.flush()
-            os.fsync(out.fileno())
-        os.replace(name, STATE)
-    finally:
-        Path(name).unlink(missing_ok=True)
+    # An existing marker already blocks dispatch. Preserve its recovery
+    # information until the replacement archive and marker are durable.
+    if pending is None:
+        write_state({**data, 'backup-complete': False})
     try:
         # Stop before archiving so configuration and credential history agree.
         check_idle()
@@ -178,10 +195,12 @@ def prepare_locked(changed, pending):
         paths = [path for path in PATHS if Path('/'+path).exists()]
         run(['tar', '--acls', '--xattrs', '-C', '/', '-cpf', str(backup/'server-state.tar'), '--', *paths])
         sync_backup(backup)
-        print(f'PBS-X protected pre-update state: {backup}', flush=True)
+        write_state(data)
     except BaseException:
-        resume()
+        if pending is None:
+            resume()
         raise
+    print(f'PBS-X protected pre-update state: {backup}', flush=True)
 
 
 def recover():

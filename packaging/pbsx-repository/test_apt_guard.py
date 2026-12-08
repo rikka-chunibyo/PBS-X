@@ -15,6 +15,8 @@ spec = importlib.util.spec_from_file_location('guard', Path(__file__).with_name(
 guard = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(guard)
 
+INSTALLED = 'proxmox-backup-server\tinstalled\n'
+
 
 class ProtectionTests(unittest.TestCase):
     def test_shared_dispatch_lock_blocks_maintenance_and_is_never_unlinked(self):
@@ -116,7 +118,7 @@ class ProtectionTests(unittest.TestCase):
                 calls.append(args)
                 if args[0] == 'tar':
                     raise RuntimeError('archive disk full')
-                return subprocess.CompletedProcess(args, 0, '', '')
+                return subprocess.CompletedProcess(args, 0, INSTALLED if args[0] == 'dpkg-query' else '', '')
 
             with patch.object(guard, 'STATE', state), patch.object(guard, 'CONFIG', root), \
                     patch.object(guard, 'RUNS', root/'runs'), patch.object(guard, 'BACKUPS', root), \
@@ -141,7 +143,7 @@ class ProtectionTests(unittest.TestCase):
                     calls.append(args)
                     if args[0] == 'tar':
                         Path(args[args.index('-cpf') + 1]).write_bytes(b'fixture archive')
-                    return subprocess.CompletedProcess(args, 0, '', '')
+                    return subprocess.CompletedProcess(args, 0, INSTALLED if args[0] == 'dpkg-query' else '', '')
 
                 def fsync(descriptor):
                     path = Path(os.readlink(f'/proc/self/fd/{descriptor}'))
@@ -164,9 +166,72 @@ class ProtectionTests(unittest.TestCase):
                 expected = [backup/'installed-packages.tsv', backup/'server-state.tar']
                 if not fail:
                     expected.extend((backup, root))
-                self.assertEqual(synced[1:], expected)
+                    self.assertTrue(synced[-1].name.startswith('.pbsx-update-'))
+                self.assertEqual(synced[1:] if fail else synced[1:-1], expected)
                 self.assertEqual(state.exists(), not fail)
                 self.assertEqual(['systemctl', 'start', *guard.UNITS] in calls, fail)
+
+    def test_failed_repair_preserves_original_recovery_marker(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            state = root/'state.json'
+            original = json.dumps({'version': 1, 'units': list(guard.UNITS), 'backup': '/old-backup'})
+            state.write_text(original)
+            calls = []
+
+            def run(args, check=True):
+                calls.append(args)
+                if args[0] == 'tar':
+                    self.assertEqual(state.read_text(), original)
+                    raise OSError('could not write replacement archive')
+                return subprocess.CompletedProcess(args, 0, '', '')
+
+            with patch.object(guard, 'STATE', state), patch.object(guard, 'RUNS', root/'runs'), \
+                    patch.object(guard, 'BACKUPS', root), patch.object(guard, 'active', return_value=False), \
+                    patch.object(guard, 'check_idle'), patch.object(guard, 'run', side_effect=run):
+                with self.assertRaisesRegex(OSError, 'replacement archive'):
+                    guard.prepare_locked({'proxmox-backup-client': 'client.deb'}, guard.read_state())
+            self.assertEqual(state.read_text(), original)
+            self.assertFalse(any(args[:2] == ['systemctl', 'start'] for args in calls))
+
+    def test_recovery_defers_half_configured_packages_until_repaired(self):
+        for name in ('proxmox-backup-server', 'proxmox-backup-client'):
+            with self.subTest(package=name), tempfile.TemporaryDirectory() as temporary:
+                state = Path(temporary)/'state.json'
+                original = json.dumps({'version': 1, 'units': list(guard.UNITS), 'backup': '/old-backup'})
+                state.write_text(original)
+                statuses = {'proxmox-backup-server': 'installed', 'proxmox-backup-client': 'installed'}
+                statuses[name] = 'half-configured'
+                calls = []
+
+                def run(args, check=True):
+                    calls.append(args)
+                    inventory = ''.join(f'{key}\t{value}\n' for key, value in statuses.items())
+                    return subprocess.CompletedProcess(args, 0, inventory if args[0] == 'dpkg-query' else '', '')
+
+                with patch.object(guard, 'STATE', state), patch.object(guard, 'active', return_value=True), \
+                        patch.object(guard, 'run', side_effect=run):
+                    with self.assertRaisesRegex(RuntimeError, f'needs package repair.*{name}'):
+                        guard.resume()
+                    self.assertEqual(state.read_text(), original)
+                    self.assertFalse(any(args[:2] == ['systemctl', 'start'] for args in calls))
+                    statuses[name] = 'installed'
+                    guard.resume()
+                self.assertFalse(state.exists())
+                self.assertIn(['systemctl', 'start', *guard.UNITS], calls)
+
+    def test_recovery_accepts_completed_intentional_removal(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            state = Path(temporary)/'state.json'
+            state.write_text(json.dumps({'version': 1, 'units': list(guard.UNITS), 'backup': '/old-backup',
+                                         'remove-server': True}))
+            inventory = 'proxmox-backup-server\tconfig-files\n'
+            with patch.object(guard, 'STATE', state), \
+                    patch.object(guard, 'run', return_value=subprocess.CompletedProcess([], 0, inventory, '')) as run:
+                guard.resume()
+            self.assertFalse(state.exists())
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(run.call_args.args[0][0], 'dpkg-query')
 
     def test_repair_retains_restart_intent_without_starting_broken_binary(self):
         with tempfile.TemporaryDirectory() as temporary:
