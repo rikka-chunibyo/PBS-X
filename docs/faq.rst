@@ -40,6 +40,10 @@ But, you should still check the `release notes
 <https://pbs.proxmox.com/wiki/Roadmap>`_ for any relevant notable,
 or breaking change.
 
+.. note:: For PBS-X, use ``apt upgrade`` after refreshing package metadata.
+   An upstream dependency can conflict with the PBS-X server and cause
+   ``apt full-upgrade`` to propose uninstalling it.
+
 For the update itself use either the Web UI *Node -> Updates* panel or
 through the CLI with:
 

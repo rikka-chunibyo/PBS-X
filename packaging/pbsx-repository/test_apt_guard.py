@@ -65,8 +65,19 @@ class ProtectionTests(unittest.TestCase):
         self.assertEqual(guard.actions(stream), {'proxmox-backup-server': '/tmp/server.deb',
                                                 'proxmox-backup-client': '**REMOVE**'})
 
+    def test_resolver_cannot_remove_server_without_explicit_opt_in(self):
+        packages = ('proxmox-backup-server 4.2.9-1+pbsx3 > - **REMOVE**\n'
+                    'proxmox-mail-forward 1.1.0 < 1.2.0 /tmp/forward.deb\n')
+        for setting in ('', 'PBSX::AllowServerRemoval=false\n',
+                        'Unrelated::AllowServerRemoval=true\n'):
+            with self.subTest(setting=setting), self.assertRaisesRegex(RuntimeError, 'would remove the PBS-X server'):
+                guard.actions(io.StringIO(f'VERSION 2\n{setting}\n{packages}'))
+        allowed = io.StringIO(f'VERSION 2\npbsx::AllowServerRemoval=true\n\n{packages}')
+        self.assertEqual(guard.actions(allowed), {'proxmox-backup-server': '**REMOVE**'})
+
     def test_unknown_protocol_and_malformed_action_fail_closed(self):
-        for value in ('VERSION 3\n', 'VERSION 2\n\ninvalid action\n'):
+        for value in ('VERSION 3\n', 'VERSION 2\nAPT::Something=value\n',
+                      'VERSION 2\n\ninvalid action\n'):
             with self.assertRaises(RuntimeError):
                 guard.actions(io.StringIO(value))
 
@@ -117,6 +128,46 @@ class ProtectionTests(unittest.TestCase):
             self.assertFalse(state.exists())
             self.assertIn(['systemctl', 'start', *guard.UNITS], calls)
 
+    def test_preflight_flushes_backup_and_aborts_if_archive_sync_fails(self):
+        for fail in (False, True):
+            with self.subTest(fail=fail), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                state = root/'state.json'
+                calls = []
+                synced = []
+                real_fsync = os.fsync
+
+                def run(args, check=True):
+                    calls.append(args)
+                    if args[0] == 'tar':
+                        Path(args[args.index('-cpf') + 1]).write_bytes(b'fixture archive')
+                    return subprocess.CompletedProcess(args, 0, '', '')
+
+                def fsync(descriptor):
+                    path = Path(os.readlink(f'/proc/self/fd/{descriptor}'))
+                    synced.append(path)
+                    if fail and path.name == 'server-state.tar':
+                        raise OSError('archive sync failed')
+                    real_fsync(descriptor)
+
+                with patch.object(guard, 'STATE', state), patch.object(guard, 'RUNS', root/'runs'), \
+                        patch.object(guard, 'BACKUPS', root), patch.object(guard, 'active', return_value=True), \
+                        patch.object(guard, 'check_idle'), patch.object(guard, 'run', side_effect=run), \
+                        patch.object(guard.os, 'fsync', side_effect=fsync):
+                    changed = {'proxmox-backup-client': '/tmp/client.deb'}
+                    if fail:
+                        with self.assertRaisesRegex(OSError, 'archive sync failed'):
+                            guard.prepare_locked(changed, None)
+                    else:
+                        guard.prepare_locked(changed, None)
+                backup, = root.glob('pbsx-apt-*')
+                expected = [backup/'installed-packages.tsv', backup/'server-state.tar']
+                if not fail:
+                    expected.extend((backup, root))
+                self.assertEqual(synced[1:], expected)
+                self.assertEqual(state.exists(), not fail)
+                self.assertEqual(['systemctl', 'start', *guard.UNITS] in calls, fail)
+
     def test_repair_retains_restart_intent_without_starting_broken_binary(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -125,6 +176,7 @@ class ProtectionTests(unittest.TestCase):
             with patch.object(guard, 'STATE', state), patch.object(guard, 'CONFIG', root), \
                     patch.object(guard, 'RUNS', root/'runs'), patch.object(guard, 'BACKUPS', root), \
                     patch.object(guard, 'active', return_value=False), patch.object(guard, 'check_idle'), \
+                    patch.object(guard, 'sync_backup'), \
                     patch.object(guard.pwd, 'getpwnam', return_value=SimpleNamespace(pw_uid=os.getuid(), pw_gid=os.getgid())), \
                     patch.object(guard, 'run', return_value=subprocess.CompletedProcess([], 0, '', '')) as run:
                 guard.prepare({'proxmox-backup-client': '/tmp/client.deb'})

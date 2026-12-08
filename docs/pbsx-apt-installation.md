@@ -2,9 +2,9 @@
 
 The public repository is `https://pbsx.rikka.ca/apt`, suite `trixie`, component
 `main`, for Debian 13 amd64. It currently serves the tested
-`4.2.9-1+pbsx2` server/client/file-restore build and `pbsx-repository` 1.0.3.
-The Ubuntu repository container is an HTTP backend at `10.0.1.37:80`;
-Nginx Proxy Manager terminates public HTTPS. There is no container TLS listener.
+`4.2.9-1+pbsx4` server/client/file-restore build and `pbsx-repository` 1.0.4.
+Nginx Proxy Manager terminates public HTTPS and forwards it over HTTP to the
+repository container.
 The [server update validation](server-pbsx2-publication.md) records the tested
 upgrade, completion recovery and backup/restore results.
 
@@ -46,6 +46,16 @@ sudo apt update
 sudo apt upgrade
 ```
 
+For scripted updates, use `apt-get --with-new-pkgs --no-remove upgrade`. This
+allows a new kernel package while keeping packages that have incompatible
+dependencies at their installed versions. For example, upstream
+`proxmox-mail-forward` 1.2.0 conflicts with PBS-X based on PBS 4.2.9, and a
+full upgrade can propose removing the server to install it.
+
+Repository support 1.0.4 rejects APT transactions that would remove the
+server, before stopping services. For a deliberate uninstall, pass
+`-o PBSX::AllowServerRemoval=true` on the explicit APT remove command.
+
 New PBS-X packages become available when a release is built, tested and published.
 Debian and unrelated Proxmox packages retain their normal sources. Fork package
 rules reject upstream executable replacements. The feed is restricted by APT
@@ -56,9 +66,11 @@ its hooks check for running PBS tasks and native host backup/restore records.
 Detected active work aborts the package transaction for retry when idle. The
 checks include other PBS tasks, so run updates from SSH or a local console with
 other PBS activity idle. The
-hooks stop the server services, save a coherent configuration/credential/run-state
-archive under root-only `/var/backups/pbsx-apt-*`, and restore previously active
-services after dpkg returns. Pending offline-device commands are retained.
+hooks stop the server services and save a coherent configuration, credential and
+run-state archive under root-only `/var/backups/pbsx-apt-*`. The archive, package
+inventory and their directory entries are flushed before dpkg can start. A flush
+failure aborts the update and restarts the previously active services. Pending
+offline-device commands are retained.
 
 An interrupted transaction leaves a restart marker in `/run`. A recovery timer
 checks each minute and resumes services once actual APT/dpkg locks are free.

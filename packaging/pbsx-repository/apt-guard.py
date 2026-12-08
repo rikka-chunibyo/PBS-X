@@ -13,6 +13,7 @@ import tempfile
 import time
 
 PACKAGES = {'proxmox-backup-server', 'proxmox-backup-client', 'proxmox-backup-file-restore', 'proxmox-backup-client-static'}
+ALLOW_SERVER_REMOVAL = 'pbsx::allowserverremoval'
 STATE = Path('/run/pbsx-repository-update.json')
 RUNS = Path('/var/lib/proxmox-backup/pbsx-host-runs')
 CONFIG = Path('/etc/proxmox-backup')
@@ -33,15 +34,27 @@ def run(args, check=True):
 def actions(stream):
     if stream.readline().strip() != 'VERSION 2':
         raise RuntimeError('Unsupported APT hook protocol; expected version 2')
+    allow_server_removal = False
     for line in stream:
         if not line.strip():
             break
+        key, separator, value = line.rstrip('\r\n').partition('=')
+        if separator and key.lower() == ALLOW_SERVER_REMOVAL:
+            allow_server_removal = value.lower() == 'true'
+    else:
+        raise RuntimeError('Missing APT hook configuration separator')
     changed = {}
     for line in stream:
         fields = line.rstrip('\r\n').split(maxsplit=4)
         if len(fields) != 5:
             raise RuntimeError('Malformed APT package action')
         name, _, _, _, action = fields
+        if name == 'proxmox-backup-server' and action == '**REMOVE**' and not allow_server_removal:
+            raise RuntimeError(
+                'APT would remove the PBS-X server. For updates, use apt upgrade '
+                'or apt-get --with-new-pkgs --no-remove upgrade. For intentional '
+                'uninstallation, set PBSX::AllowServerRemoval=true on that APT command.'
+            )
         if name in PACKAGES:
             changed[name] = action
     return changed
@@ -49,6 +62,18 @@ def actions(stream):
 
 def active(unit):
     return run(['systemctl', 'is-active', '--quiet', unit], False).returncode == 0
+
+
+def sync_backup(backup):
+    for filename in ('installed-packages.tsv', 'server-state.tar'):
+        with (backup/filename).open('rb') as stream:
+            os.fsync(stream.fileno())
+    for directory in (backup, backup.parent):
+        descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
 
 
 def check_idle():
@@ -135,11 +160,14 @@ def prepare_locked(changed, pending):
     data = {'version': 1, 'units': units, 'backup': str(backup), 'packages': sorted(changed),
             'remove-server': changed.get('proxmox-backup-server') == '**REMOVE**'}
     descriptor, name = tempfile.mkstemp(prefix='.pbsx-update-', dir=STATE.parent)
-    with os.fdopen(descriptor, 'w') as out:
-        json.dump(data, out)
-        out.flush()
-        os.fsync(out.fileno())
-    os.replace(name, STATE)
+    try:
+        with os.fdopen(descriptor, 'w') as out:
+            json.dump(data, out)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(name, STATE)
+    finally:
+        Path(name).unlink(missing_ok=True)
     try:
         # Stop before archiving so configuration and credential history agree.
         check_idle()
@@ -149,6 +177,7 @@ def prepare_locked(changed, pending):
                 raise RuntimeError('Host work became active; update cancelled')
         paths = [path for path in PATHS if Path('/'+path).exists()]
         run(['tar', '--acls', '--xattrs', '-C', '/', '-cpf', str(backup/'server-state.tar'), '--', *paths])
+        sync_backup(backup)
         print(f'PBS-X protected pre-update state: {backup}', flush=True)
     except BaseException:
         resume()
