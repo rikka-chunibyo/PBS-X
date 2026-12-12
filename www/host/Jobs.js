@@ -2,7 +2,7 @@ Ext.define('pbsx-host-backup-jobs', {
     extend: 'Ext.data.Model',
     fields: [
 	'id', 'host', 'store', 'ns', 'sources', 'excludes', 'schedule', 'snapshot-mode',
-	'change-detection-mode', 'enable', 'comment',
+	'change-detection-mode', 'enable', 'comment', 'max-backup-age-hours',
     ],
     idProperty: 'id',
 });
@@ -114,6 +114,13 @@ Ext.define('PBS.HostBackupJobView', {
 	{ header: gettext('Datastore'), dataIndex: 'store', width: 140 },
 	{ header: gettext('Namespace'), dataIndex: 'ns', width: 140, renderer: value => value || '/' },
 	{ header: gettext('Schedule'), dataIndex: 'schedule', width: 160, renderer: value => value || gettext('Manual') },
+	{
+	    header: gettext('Max Backup Age'),
+	    dataIndex: 'max-backup-age-hours',
+	    width: 130,
+	    renderer: value => value
+		? Ext.String.format(gettext('{0} hours'), value) : gettext('Off'),
+	},
 	{
 	    header: gettext('Sources'),
 	    dataIndex: 'sources',

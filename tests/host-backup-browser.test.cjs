@@ -40,8 +40,21 @@ for (const [path, archive] of [
 ]) assert.throws(() => browser.restorePath(encoded(path), archive), `${path} must not select a different restore target`);
 assert.throws(() => browser.restorePath('@@@', 'root.pxar.didx'));
 assert.throws(() => browser.restorePath(Buffer.from([47, 255]).toString('base64'), 'root.mpxar.didx'));
-const snapshot = { store: 'backup store', ns: 'family/phone', 'backup-id': 'photos-id', 'backup-time': 1780000000 };
+const snapshot = { store: 'backup store', ns: 'family/phone', 'backup-id': 'photos-id', 'backup-time': 1780000000, finished: true };
 const view = { host: 'original-host', getSelection: () => [{ data: snapshot }] };
+const grid = definitions['PBS.HostBackupSnapshotView'];
+const incomplete = { data: { ...snapshot, finished: false } };
+for (const button of grid.tbar) {
+    assert.equal(button.enableFn(incomplete), false);
+    grid.controller[button.handler].call({ getView: () => ({ getSelection: () => [incomplete] }) });
+}
+assert.equal(request, undefined);
+assert.equal(created, undefined);
+const verification = grid.columns.find(column => column.dataIndex === 'verification').renderer;
+assert.equal(verification(null, {}, incomplete), 'Incomplete or unavailable');
+assert.equal(verification({ state: 'ok' }, {}, { data: snapshot }), 'Verified');
+assert.equal(verification({ state: 'failed' }, {}, { data: snapshot }), 'Verification failed');
+assert.equal(verification(null, {}, { data: snapshot }), 'Not verified');
 definitions['PBS.HostBackupSnapshotView'].controller.browseSnapshot.call({ getView: () => view });
 assert.equal(request.url, '/api2/json/admin/datastore/backup%20store/files');
 assert.equal(request.params.ns, 'family/phone');

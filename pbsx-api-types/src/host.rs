@@ -5,6 +5,7 @@ use proxmox_schema::{Schema, StringSchema, Updater, api};
 use pbs_api_types::{
     BACKUP_ID_SCHEMA, BACKUP_NAMESPACE_SCHEMA, BACKUP_TIME_SCHEMA, BackupNamespace,
     DATASTORE_SCHEMA, JOB_ID_SCHEMA, PROXMOX_SAFE_ID_FORMAT, SINGLE_LINE_COMMENT_SCHEMA,
+    SnapshotVerifyState,
 };
 
 pub const HOST_ID_SCHEMA: Schema = StringSchema::new("PBS-X host ID.")
@@ -421,6 +422,13 @@ pub enum HostChangeDetectionMode {
             optional: true,
             schema: HOST_BACKUP_SCHEDULE_SCHEMA,
         },
+        "max-backup-age-hours": {
+            optional: true,
+            type: u32,
+            minimum: 1,
+            maximum: 8760,
+            description: "Send a missed-backup notification after this many hours without a completed backup.",
+        },
         "snapshot-mode": {
             type: HostSnapshotMode,
             optional: true,
@@ -458,6 +466,8 @@ pub struct HostBackupJobConfig {
     pub excludes: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub schedule: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_backup_age_hours: Option<u32>,
     #[serde(default)]
     pub snapshot_mode: HostSnapshotMode,
     #[serde(default)]
@@ -544,6 +554,21 @@ pub struct HostBackupRunCommand {
     pub backup_time: i64,
 }
 
+impl HostBackupRunCommand {
+    /// Match the backup settings frozen when a run was queued.
+    pub fn matches_job(&self, job: &HostBackupJobConfig) -> bool {
+        self.job_id == job.id
+            && self.host_id == job.host
+            && self.store == job.store
+            && self.ns.as_ref().filter(|ns| !ns.is_root())
+                == job.ns.as_ref().filter(|ns| !ns.is_root())
+            && self.sources == job.sources
+            && self.excludes == job.excludes
+            && self.snapshot_mode == job.snapshot_mode
+            && self.change_detection_mode == job.change_detection_mode
+    }
+}
+
 #[api(
     properties: {
         "host-id": { schema: HOST_ID_SCHEMA },
@@ -619,6 +644,8 @@ pub enum HostBackupRunState {
     Running,
     /// The run has completed and its result is in history.
     Finished,
+    /// The queued run became obsolete before the agent claimed it.
+    Cancelled,
 }
 
 #[api(
@@ -778,13 +805,21 @@ pub struct HostBackupRunInfo {
             type: u64,
             description: "Snapshot size in bytes, if known.",
         },
+        finished: {
+            type: bool,
+            description: "Whether the snapshot has a readable completed manifest.",
+        },
+        verification: {
+            optional: true,
+            type: SnapshotVerifyState,
+        },
         protected: {
             type: bool,
             description: "Whether the snapshot is protected from pruning.",
         },
     },
 )]
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "kebab-case")]
 /// A normal PBS host snapshot associated with a registered PBS-X host.
 pub struct HostSnapshotListItem {
@@ -799,6 +834,9 @@ pub struct HostSnapshotListItem {
     pub comment: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size: Option<u64>,
+    pub finished: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verification: Option<SnapshotVerifyState>,
     pub protected: bool,
 }
 

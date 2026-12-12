@@ -59,7 +59,8 @@ Ext.define('PBS.HostBackupRunView', {
     columns: [
 	{ header: gettext('Backup Time'), dataIndex: 'backup-time', width: 165, renderer: Proxmox.Utils.render_timestamp },
 	{ header: gettext('Job ID'), dataIndex: 'job-id', width: 150 },
-	{ header: gettext('State'), dataIndex: 'state', width: 90 },
+	{ header: gettext('State'), dataIndex: 'state', width: 90, renderer: value =>
+	    value === 'cancelled' ? gettext('Cancelled') : value },
 	{ header: gettext('Stage'), dataIndex: 'stage', width: 120, renderer: value => value || '-' },
 	{
 	    header: gettext('Processed'),

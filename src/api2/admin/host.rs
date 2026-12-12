@@ -244,6 +244,9 @@ pub async fn list_host_snapshots(
                         backup_time: snapshot.backup.time,
                         comment: snapshot.comment,
                         size: snapshot.size,
+                        // The ordinary listing provides a size only after reading the manifest.
+                        finished: snapshot.size.is_some(),
+                        verification: snapshot.verification,
                         protected: snapshot.protected,
                     });
                 }
@@ -452,9 +455,24 @@ pub fn run_restore(
         http_bail!(FORBIDDEN, "{err}");
     }
 
+    let backup_id = backup_id.as_deref().unwrap_or(&name);
+    // Check the exact snapshot after datastore authorization. The reader must
+    // still authorize and open it again on the target when it claims the run.
+    let datastore = pbs_datastore::DataStore::lookup_datastore(crate::tools::lookup_with(
+        &store,
+        Operation::Read,
+    ))?;
+    let snapshot =
+        datastore.backup_dir_from_parts(effective_ns, BackupType::Host, backup_id, backup_time)?;
+    if crate::tools::read_backup_index(&snapshot)?.is_none() {
+        http_bail!(
+            BAD_REQUEST,
+            "The requested backup is incomplete or no longer exists"
+        );
+    }
     crate::server::host::queue_host_restore(
         &target_host,
-        backup_id.as_deref().unwrap_or(&name),
+        backup_id,
         &store,
         ns,
         backup_time,

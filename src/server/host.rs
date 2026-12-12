@@ -21,6 +21,8 @@ use pbsx_api_types::{
     HostRestoreRunProgress, HostRestoreRunResult, HostRestoreRunState,
 };
 
+#[path = "host_backup_health.rs"]
+pub mod backup_health;
 #[path = "host_run_completion.rs"]
 mod run_completion;
 
@@ -831,6 +833,8 @@ struct HostBackupRunHistory {
     result: HostBackupRunResult,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     progress: Option<HostBackupRunProgressRecord>,
+    #[serde(default)]
+    cancelled: bool,
     finished_at: i64,
 }
 
@@ -915,6 +919,19 @@ fn run_progress_path(host: &str, run_id: &str) -> PathBuf {
 /// Queue one configured host backup job for pickup by the enrolled agent.
 pub fn queue_host_backup(job: &HostBackupJobConfig) -> Result<HostBackupRunCommand, Error> {
     let _maintenance = pbs_config::maintenance::lock_host_dispatch()?;
+    let _job_config = open_backup_lockfile(
+        pbs_config::host_backup::HOST_BACKUP_CFG_LOCKFILE,
+        None,
+        false,
+    )?;
+    let (config, _) = pbs_config::host_backup::config()?;
+    let current: HostBackupJobConfig = config.lookup("host-backup", &job.id)?;
+    if !current.enable || current != *job {
+        bail!(
+            "PBS-X host backup job '{}' changed before it could be queued",
+            job.id
+        );
+    }
     let (host_config, _) = pbs_config::host::config()?;
     let host: HostConfig = host_config
         .lookup("host", &job.host)
@@ -938,7 +955,12 @@ pub fn queue_host_backup(job: &HostBackupJobConfig) -> Result<HostBackupRunComma
                     continue;
                 }
                 if let Ok(existing) = read_run_command(&path) {
-                    if existing.job_id == job.id {
+                    if existing.matches_job(job)
+                        && !base
+                            .join("history")
+                            .join(format!("{}.json", existing.run_id))
+                            .try_exists()?
+                    {
                         return Ok(existing);
                     }
                 }
@@ -1014,10 +1036,45 @@ fn first_json_file(path: &Path) -> Result<Option<PathBuf>, Error> {
     Ok(files.into_iter().next())
 }
 
+fn queued_job_is_current(
+    command: &HostBackupRunCommand,
+    job: Option<&HostBackupJobConfig>,
+) -> bool {
+    job.is_some_and(|job| job.enable && command.matches_job(job))
+}
+
+#[cfg(test)]
+#[test]
+fn queued_job_rechecks_enabled_job_and_frozen_settings() -> Result<(), Error> {
+    let mut job: HostBackupJobConfig = serde_json::from_value(serde_json::json!({
+        "id": "test-job", "host": "test-host", "store": "store", "sources": ["/data"]
+    }))?;
+    let command: HostBackupRunCommand = serde_json::from_value(serde_json::json!({
+        "run-id": "100-fixture", "job-id": job.id, "host-id": job.host,
+        "store": job.store, "sources": job.sources, "snapshot-mode": "auto",
+        "change-detection-mode": "metadata", "requested-at": 100, "backup-time": 100
+    }))?;
+    assert!(queued_job_is_current(&command, Some(&job)));
+    assert!(!queued_job_is_current(&command, None));
+    job.enable = false;
+    assert!(!queued_job_is_current(&command, Some(&job)));
+    job.enable = true;
+    job.max_backup_age_hours = Some(48);
+    assert!(queued_job_is_current(&command, Some(&job)));
+    job.excludes.push("private".into());
+    assert!(!queued_job_is_current(&command, Some(&job)));
+    Ok(())
+}
+
 /// Atomically claim the next run for a host. An existing running command is returned again so an
 /// agent restart can recover a run whose HTTP response or process was lost.
 pub fn claim_host_backup(host: &str) -> Result<Option<HostBackupRunCommand>, Error> {
     let _maintenance = pbs_config::maintenance::lock_host_dispatch()?;
+    let _job_config = open_backup_lockfile(
+        pbs_config::host_backup::HOST_BACKUP_CFG_LOCKFILE,
+        None,
+        false,
+    )?;
     create_run_dirs(host)?;
     let _lock = host_run_lock(host)?;
     let base = run_host_dir(host);
@@ -1046,17 +1103,67 @@ pub fn claim_host_backup(host: &str) -> Result<Option<HostBackupRunCommand>, Err
         ensure_initial_run_progress(&command)?;
         return Ok(Some(command));
     }
-    let Some(queued) = first_json_file(&base.join("queued"))? else {
-        return Ok(None);
-    };
-    let file_name = queued
-        .file_name()
-        .ok_or_else(|| format_err!("invalid queued host run path"))?;
-    let running = base.join("running").join(file_name);
-    std::fs::rename(&queued, &running)?;
-    let command = read_run_command(&running)?;
-    ensure_initial_run_progress(&command)?;
-    Ok(Some(command))
+    let (config, _) = pbs_config::host_backup::config()?;
+    while let Some(queued) = first_json_file(&base.join("queued"))? {
+        let command = read_run_command(&queued)?;
+        let filename = format!("{}.json", command.run_id);
+        if command.host_id != host
+            || queued.file_name().and_then(|name| name.to_str()) != Some(filename.as_str())
+        {
+            bail!("queued host backup identity mismatch");
+        }
+        let history = base.join("history").join(&filename);
+        let validate = |record: &HostBackupRunHistory| {
+            if !record.cancelled || record.command != command {
+                bail!("queued host backup cancellation identity mismatch");
+            }
+            Ok(())
+        };
+        if run_completion::retire_completed(&queued, &history, validate, |record| &record.command)?
+        {
+            continue;
+        }
+        let current: Option<HostBackupJobConfig> = config
+            .sections
+            .contains_key(&command.job_id)
+            .then(|| config.lookup("host-backup", &command.job_id))
+            .transpose()?;
+        if queued_job_is_current(&command, current.as_ref()) {
+            std::fs::rename(&queued, base.join("running").join(filename))?;
+            ensure_initial_run_progress(&command)?;
+            return Ok(Some(command));
+        }
+        run_completion::finish(
+            &queued,
+            &history,
+            |queued: HostBackupRunCommand| {
+                Ok(HostBackupRunHistory {
+                    result: HostBackupRunResult {
+                        host_id: queued.host_id.clone(),
+                        run_id: queued.run_id.clone(),
+                        success: false,
+                        error: Some("Backup job was removed, disabled, or its backup settings changed before pickup".into()),
+                        backup_time: None,
+                        files: None,
+                        directories: None,
+                        logical_bytes: None,
+                        duration_ms: None,
+                    },
+                    command: queued,
+                    progress: None,
+                    cancelled: true,
+                    finished_at: proxmox_time::epoch_i64(),
+                })
+            },
+            validate,
+            |record| &record.command,
+            write_run_json,
+        )?;
+        if let Err(err) = prune_host_run_history(&base.join("history"), 200) {
+            log::warn!("unable to prune PBS-X host backup history: {err}");
+        }
+    }
+    Ok(None)
 }
 
 fn ensure_initial_run_progress(command: &HostBackupRunCommand) -> Result<(), Error> {
@@ -1142,6 +1249,7 @@ pub fn finish_host_backup(result: &HostBackupRunResult) -> Result<(), Error> {
                 command,
                 result: result.clone(),
                 progress: read_run_progress(&progress_path).ok(),
+                cancelled: false,
                 finished_at: proxmox_time::epoch_i64(),
             })
         },
@@ -1247,6 +1355,13 @@ pub fn list_host_backup_runs(host: &str) -> Result<Vec<HostBackupRunInfo>, Error
                 let Ok(command) = read_run_command(&path) else {
                     continue;
                 };
+                if base
+                    .join("history")
+                    .join(format!("{}.json", command.run_id))
+                    .is_file()
+                {
+                    continue;
+                }
                 let progress = if matches!(state, HostBackupRunState::Running) {
                     read_run_progress(&run_progress_path(host, &command.run_id)).ok()
                 } else {
@@ -1268,11 +1383,15 @@ pub fn list_host_backup_runs(host: &str) -> Result<Vec<HostBackupRunInfo>, Error
             };
             let mut info = run_info_from_command(
                 &history.command,
-                HostBackupRunState::Finished,
+                if history.cancelled {
+                    HostBackupRunState::Cancelled
+                } else {
+                    HostBackupRunState::Finished
+                },
                 history.progress.as_ref(),
             );
             info.finished_at = Some(history.finished_at);
-            info.success = Some(history.result.success);
+            info.success = (!history.cancelled).then_some(history.result.success);
             info.error = history.result.error.clone();
             info.files = history.result.files.unwrap_or(info.files);
             info.directories = history.result.directories.unwrap_or(0);

@@ -72,6 +72,7 @@ mod tests {
             sources: vec!["C:\\".to_string()],
             excludes: Vec::new(),
             schedule: Some("daily".to_string()),
+            max_backup_age_hours: None,
             snapshot_mode: HostSnapshotMode::Auto,
             change_detection_mode: HostChangeDetectionMode::Metadata,
             enable: true,

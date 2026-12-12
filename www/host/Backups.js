@@ -1,6 +1,6 @@
 Ext.define('pbsx-host-snapshot', {
     extend: 'Ext.data.Model',
-    fields: ['store', 'ns', 'backup-id', 'backup-time', 'comment', 'size', 'protected'],
+    fields: ['store', 'ns', 'backup-id', 'backup-time', 'comment', 'size', 'protected', 'finished', 'verification'],
 });
 
 Ext.define('PBS.HostBackupBrowser', {
@@ -192,7 +192,7 @@ Ext.define('PBS.HostBackupSnapshotView', {
 	browseSnapshot: function() {
 	    let view = this.getView();
 	    let selection = view.getSelection();
-	    if (!selection.length) {
+	    if (selection[0]?.data.finished !== true) {
 		return;
 	    }
 	    let data = { ...selection[0].data };
@@ -231,7 +231,7 @@ Ext.define('PBS.HostBackupSnapshotView', {
 	restoreSnapshot: function() {
 	    let view = this.getView();
 	    let selection = view.getSelection();
-	    if (selection.length < 1) {
+	    if (selection[0]?.data.finished !== true) {
 		return;
 	    }
 	    let data = selection[0].data;
@@ -267,6 +267,7 @@ Ext.define('PBS.HostBackupSnapshotView', {
 	    text: gettext('Browse files'),
 	    iconCls: 'fa fa-folder-open-o',
 	    disabled: true,
+	    enableFn: record => record.data.finished === true,
 	    handler: 'browseSnapshot',
 	},
 	{
@@ -274,6 +275,7 @@ Ext.define('PBS.HostBackupSnapshotView', {
 	    text: gettext('Restore'),
 	    iconCls: 'fa fa-undo',
 	    disabled: true,
+	    enableFn: record => record.data.finished === true,
 	    handler: 'restoreSnapshot',
 	},
     ],
@@ -288,6 +290,21 @@ Ext.define('PBS.HostBackupSnapshotView', {
 	{ header: gettext('Datastore'), dataIndex: 'store', width: 150 },
 	{ header: gettext('Namespace'), dataIndex: 'ns', width: 150, renderer: value => value || '/' },
 	{ header: gettext('Backup ID'), dataIndex: 'backup-id', width: 180, renderer: Ext.String.htmlEncode },
+	{
+	    header: gettext('Verification'),
+	    dataIndex: 'verification',
+	    width: 165,
+	    renderer: function(value, _meta, record) {
+		if (!record.data.finished) {
+		    return gettext('Incomplete or unavailable');
+		}
+		switch (value?.state) {
+		    case 'ok': return gettext('Verified');
+		    case 'failed': return gettext('Verification failed');
+		    default: return gettext('Not verified');
+		}
+	    },
+	},
 	{
 	    header: gettext('Size'),
 	    dataIndex: 'size',

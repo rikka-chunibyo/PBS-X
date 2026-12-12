@@ -1,0 +1,10 @@
+Host: {{host-id}}
+Job: {{job-id}}
+Datastore: {{datastore}}
+
+This job has no completed backup within its {{hours}} hour limit.
+{{#if last-backup}}
+Latest available backup: {{last-backup}}
+{{else}}
+No completed backup for this job was found.
+{{/if}}

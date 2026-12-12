@@ -10,6 +10,19 @@ restore counters, and service start/stop/restart. Job editing, scheduling,
 retention and restore requests remain in the PBS-X server UI. This is a companion
 preview, not yet a complete local job-management application.
 
+Under **Hosts → Jobs**, set **Max Backup Age (hours)** in Advanced to receive
+a missed-backup warning. A blank value leaves monitoring off. Each job uses its
+own completed runs, even when it shares a snapshot group with another job. The
+server checks that the snapshot still exists. A job with no known backup gets
+one configured interval from when monitoring starts. PBS notification matchers
+can route warning events of type `host-backup-overdue` by `host-id`, `job-id`
+or `datastore`. An overdue job generates one warning until it has a fresh
+backup again.
+
+**Hosts → Backups** shows the PBS server verification result for each snapshot.
+Snapshots without a readable completed manifest cannot be browsed or restored
+from this view. The Android app continues to manage its own backup schedules.
+
 The desktop and CLI read a limited public snapshot written every two seconds.
 It includes phase, connection status, byte/file counts and last-operation outcome;
 it excludes filenames, URLs, host IDs, enrollment codes, storage API keys and raw

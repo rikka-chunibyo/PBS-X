@@ -167,6 +167,16 @@ Ext.define('PBS.window.HostBackupJobEdit', {
 
 	advancedColumn1: [
 	    {
+		xtype: 'proxmoxintegerfield',
+		fieldLabel: gettext('Max Backup Age (hours)'),
+		name: 'max-backup-age-hours',
+		allowBlank: true,
+		minValue: 1,
+		maxValue: 8760,
+		emptyText: gettext('Off'),
+		cbind: { deleteEmpty: '{!isCreate}' },
+	    },
+	    {
 		xtype: 'pmxDisplayEditField',
 		fieldLabel: gettext('Job ID'),
 		emptyText: gettext('Autogenerate'),

@@ -756,6 +756,23 @@ async fn schedule_host_backup_jobs() {
         if !job.enable {
             continue;
         }
+        if job.max_backup_age_hours.is_some() {
+            let monitored = job.clone();
+            match tokio::task::spawn_blocking(move || {
+                proxmox_backup::server::host::backup_health::check(
+                    &monitored,
+                    proxmox_time::epoch_i64(),
+                )
+            })
+            .await
+            {
+                Ok(Ok(())) => (),
+                Ok(Err(err)) => {
+                    log::warn!("could not check PBS-X backup age for {job_id}: {err:#}")
+                }
+                Err(err) => log::warn!("PBS-X backup age check failed for {job_id}: {err}"),
+            }
+        }
         let Some(schedule) = job.schedule.as_deref() else {
             continue;
         };

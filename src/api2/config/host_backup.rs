@@ -185,6 +185,8 @@ pub enum DeletableProperty {
     Namespace,
     /// Clear the configured backup schedule.
     Schedule,
+    /// Turn off missed-backup notifications for this job.
+    MaxBackupAgeHours,
     /// Clear the administrator-facing job comment.
     Comment,
 }
@@ -242,6 +244,7 @@ pub fn update_host_backup_job(
             match prop {
                 DeletableProperty::Namespace => data.ns = None,
                 DeletableProperty::Schedule => data.schedule = None,
+                DeletableProperty::MaxBackupAgeHours => data.max_backup_age_hours = None,
                 DeletableProperty::Comment => data.comment = None,
             }
         }
@@ -270,6 +273,9 @@ pub fn update_host_backup_job(
     }
     if let Some(schedule) = update.schedule {
         data.schedule = Some(schedule);
+    }
+    if let Some(hours) = update.max_backup_age_hours {
+        data.max_backup_age_hours = Some(hours);
     }
     if let Some(snapshot_mode) = update.snapshot_mode {
         data.snapshot_mode = snapshot_mode;

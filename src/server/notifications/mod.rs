@@ -272,6 +272,36 @@ pub fn send_verify_status(
     Ok(())
 }
 
+pub(super) fn send_host_backup_overdue(
+    job: &pbsx_api_types::HostBackupJobConfig,
+    hours: u32,
+    last_backup: Option<i64>,
+) -> Result<(), Error> {
+    let last_backup = last_backup
+        .map(proxmox_time::epoch_to_rfc3339_utc)
+        .transpose()?;
+    let data = serde_json::json!({
+        "job-id": job.id,
+        "host-id": job.host,
+        "datastore": job.store,
+        "hours": hours,
+        "last-backup": last_backup,
+    });
+    let metadata = HashMap::from([
+        ("type".into(), "host-backup-overdue".into()),
+        ("hostname".into(), proxmox_sys::nodename().into()),
+        ("job-id".into(), job.id.clone()),
+        ("host-id".into(), job.host.clone()),
+        ("datastore".into(), job.store.clone()),
+    ]);
+    send_notification(Notification::from_template(
+        Severity::Warning,
+        "host-backup-overdue",
+        data,
+        metadata,
+    ))
+}
+
 pub fn send_prune_status(
     store: &str,
     jobname: &str,
