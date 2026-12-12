@@ -129,7 +129,7 @@ const snapshots = definitions['PBS.HostBackupSnapshotView'];
 const originalCreate = context.Ext.create;
 let opened;
 context.Ext.create = (name, config) => { opened = {name, config}; return {show() {}}; };
-const selected = {store: 'backup', ns: 'devices/source-host', 'backup-id': 'documents', 'backup-time': 123};
+const selected = {store: 'backup', ns: 'devices/source-host', 'backup-id': 'documents', 'backup-time': 123, finished: true};
 snapshots.controller.restoreSnapshot.call({getView: () => ({host: 'source-host', getSelection: () => [{data: selected}]})});
 assert.equal(opened.name, 'PBS.window.HostRestore');
 assert.equal(opened.config.host, 'source-host');
