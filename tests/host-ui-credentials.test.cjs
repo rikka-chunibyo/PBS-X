@@ -59,6 +59,16 @@ vm.createContext(context);
 for (const file of ['Agent.js', 'Backups.js']) {
     vm.runInContext(fs.readFileSync(path.join(__dirname, '../www/host', file), 'utf8'), context);
 }
+context.PBS = { Utils: {} };
+vm.runInContext(fs.readFileSync(path.join(__dirname, '../www/window/HostBackupJobEdit.js'), 'utf8'), context);
+const jobDefaults = definitions['PBS.window.HostBackupJobEdit'].cbindData;
+const prefix = 'a'.repeat(32);
+for (const tail of ['', '-', '.Mixed_Case', '-'.repeat(32), '_abc', 'b'.repeat(32)]) {
+    const host = prefix + tail;
+    const expected = tail && /^[a-zA-Z0-9_]/.test(tail) ? prefix + '/' + tail : host;
+    assert.equal(jobDefaults.call({}, {host}).namespace, 'devices/' + expected);
+    assert.equal(jobDefaults.call({}, {host, id: 'existing'}).namespace, undefined);
+}
 definitions['PBS.HostAgentView'].controller.generateEnrollmentToken.call({ getView: () => view });
 assert.equal(request.method, 'POST');
 assert.equal(JSON.stringify(request.params), '{"revoke-existing-keys":false,"store":"backup","ns":"destination-device"}');

@@ -6,6 +6,15 @@ import org.junit.Test;
 
 public class PathsTest {
   @Test
+  public void deviceNamespacesPreserveValidSplitsAndPunctuation() {
+    String prefix = "a".repeat(32);
+    for (String tail : new String[] {"", "-", ".Mixed_Case", "-".repeat(32)}) {
+      assertEquals("devices/" + prefix + tail, BackupJob.deviceNamespace(prefix + tail));
+    }
+    assertEquals("devices/" + prefix + "/_abc", BackupJob.deviceNamespace(prefix + "_abc"));
+  }
+
+  @Test
   public void acceptsPortableNames() {
     assertEquals(0, Paths.parts(".").length);
     assertArrayEquals(new String[] {"Photos", "猫 photo.jpg"}, Paths.parts("Photos/猫 photo.jpg"));

@@ -153,20 +153,55 @@ fn merge_parameters(
         .collect();
 
     if let Some(Value::Object(map)) = param {
-        param_list.extend(map.into_iter().map(|(k, v)| {
-            (
-                k,
-                match v {
-                    Value::String(s) => s,
-                    _ => unreachable!(), // we're in the CLI
-                },
-            )
-        }));
+        for (key, value) in map {
+            // The CLI collects repeated options into an array. Preserve order
+            // and let the endpoint schema reject duplicates on scalar fields.
+            match value {
+                Value::String(value) => param_list.push((key, value)),
+                Value::Array(values) => {
+                    for value in values {
+                        let Value::String(value) = value else {
+                            bail!("expected a string for option '{key}'");
+                        };
+                        param_list.push((key.clone(), value));
+                    }
+                }
+                _ => bail!("expected a string for option '{key}'"),
+            }
+        }
     }
 
     let params = schema.parse_parameter_strings(&param_list, true)?;
 
     Ok(params)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_options_use_endpoint_cardinality() -> Result<(), Error> {
+        let (endpoint, path) = get_api_method("create", "/config/notifications/matchers")?;
+        let fields = json!(["exact:type=host-backup-overdue", "exact:job-id=test-job"]);
+        let mut options = json!({"name":"test-rule", "target":"test-hook", "match-field":fields});
+        let parsed = merge_parameters(&path, Some(options.clone()), endpoint.parameters)?;
+        assert_eq!(parsed["match-field"], fields);
+        options["name"] = json!(["first", "second"]);
+        assert!(merge_parameters(&path, Some(options.clone()), endpoint.parameters).is_err());
+        options["name"] = json!([false]);
+        assert!(merge_parameters(&path, Some(options), endpoint.parameters).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn webhook_method_is_forwarded_to_the_endpoint() -> Result<(), Error> {
+        let (endpoint, path) = get_api_method("create", "/config/notifications/endpoints/webhook")?;
+        let options = json!({"name":"test-hook", "method":"post", "url":"http://127.0.0.1/"});
+        let parsed = merge_parameters(&path, Some(options), endpoint.parameters)?;
+        assert_eq!(parsed["method"], "post");
+        Ok(())
+    }
 }
 
 fn use_http_client() -> bool {
@@ -290,7 +325,7 @@ async fn call_api_and_format_result(
     input: {
         additional_properties: true,
         properties: {
-            method: {
+            "api-command": {
                 type: String,
                 description: "The Method",
             },
@@ -307,12 +342,12 @@ async fn call_api_and_format_result(
 )]
 /// Call API on `<api-path>`
 async fn api_call(
-    method: String,
+    api_command: String,
     api_path: String,
     param: Value,
     rpcenv: &mut dyn RpcEnvironment,
 ) -> Result<(), Error> {
-    call_api_and_format_result(method, api_path, param, rpcenv).await
+    call_api_and_format_result(api_command, api_path, param, rpcenv).await
 }
 
 #[api(
@@ -465,28 +500,28 @@ pub fn api_commands() -> CommandLineInterface {
         .insert(
             "get",
             CliCommand::new(&API_METHOD_API_CALL)
-                .fixed_param("method", "get".to_string())
+                .fixed_param("api-command", "get".to_string())
                 .arg_param(&["api-path"])
                 .completion_cb("api-path", complete_api_path!(Some("r"))),
         )
         .insert(
             "set",
             CliCommand::new(&API_METHOD_API_CALL)
-                .fixed_param("method", "set".to_string())
+                .fixed_param("api-command", "set".to_string())
                 .arg_param(&["api-path"])
                 .completion_cb("api-path", complete_api_path!(Some("w"))),
         )
         .insert(
             "create",
             CliCommand::new(&API_METHOD_API_CALL)
-                .fixed_param("method", "create".to_string())
+                .fixed_param("api-command", "create".to_string())
                 .arg_param(&["api-path"])
                 .completion_cb("api-path", complete_api_path!(Some("c"))),
         )
         .insert(
             "delete",
             CliCommand::new(&API_METHOD_API_CALL)
-                .fixed_param("method", "delete".to_string())
+                .fixed_param("api-command", "delete".to_string())
                 .arg_param(&["api-path"])
                 .completion_cb("api-path", complete_api_path!(Some("d"))),
         )

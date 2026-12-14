@@ -142,6 +142,7 @@ pub fn create_host_backup_job(
     crate::server::host::initialize_host_upload_acl_tracking(&config.host)?;
     section_config.set_data(&config.id, "host-backup", &config)?;
     pbs_config::host_backup::save_config(&section_config)?;
+    crate::server::host::backup_health::reset(&config);
     crate::server::jobstate::create_state_file("hostbackup", &config.id)?;
     crate::server::host::sync_host_upload_acl(&config.host)?;
     Ok(())
@@ -232,12 +233,13 @@ pub fn update_host_backup_job(
     pbs_config::detect_modified_configuration_file(digest.as_deref(), &expected_digest)?;
 
     let mut data: HostBackupJobConfig = config.lookup("host-backup", &id)?;
-    let previous_host = data.host.clone();
+    let previous = data.clone();
+    let previous_host = &previous.host;
     if !check_modify_access(&user_info, &auth_id, &data) {
         bail!("permission check failed");
     }
 
-    crate::server::host::initialize_host_upload_acl_tracking(&previous_host)?;
+    crate::server::host::initialize_host_upload_acl_tracking(previous_host)?;
 
     if let Some(delete) = delete {
         for prop in delete {
@@ -296,13 +298,17 @@ pub fn update_host_backup_job(
     }
 
     ensure_job_namespace(&data, rpcenv)?;
-    if data.host != previous_host {
+    if &data.host != previous_host {
         crate::server::host::initialize_host_upload_acl_tracking(&data.host)?;
     }
     config.set_data(&id, "host-backup", &data)?;
     pbs_config::host_backup::save_config(&config)?;
-    crate::server::host::sync_host_upload_acl(&previous_host)?;
-    if data.host != previous_host {
+    if previous_host != &data.host || !data.enable || data.max_backup_age_hours.is_none() {
+        crate::server::host::backup_health::reset(&previous);
+    }
+    crate::server::host::sync_host_upload_acl(previous_host)?;
+    if &data.host != previous_host {
+        crate::server::host::backup_health::reset(&data);
         crate::server::host::sync_host_upload_acl(&data.host)?;
     }
     Ok(())
@@ -344,6 +350,7 @@ pub fn delete_host_backup_job(
     crate::server::host::initialize_host_upload_acl_tracking(&job.host)?;
     config.sections.remove(&id);
     pbs_config::host_backup::save_config(&config)?;
+    crate::server::host::backup_health::reset(&job);
     crate::server::jobstate::remove_state_file("hostbackup", &id)?;
     crate::server::host::sync_host_upload_acl(&job.host)?;
     Ok(())

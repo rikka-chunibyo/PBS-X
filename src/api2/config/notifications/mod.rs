@@ -14,6 +14,8 @@ use crate::api2::admin::datastore::list_datastores_checked;
 use crate::api2::admin::prune::list_prune_jobs;
 use crate::api2::admin::sync::{ListSyncDirection, list_config_sync_jobs};
 use crate::api2::admin::verify::list_verification_jobs;
+use crate::api2::config::host::list_hosts;
+use crate::api2::config::host_backup::list_host_backup_jobs;
 use crate::api2::config::media_pool::list_pools;
 use crate::api2::tape::backup::list_tape_backup_jobs;
 
@@ -88,11 +90,18 @@ pub struct MatchableValue {
 )]
 /// Get all known metadata fields.
 pub fn get_fields() -> Result<Vec<MatchableField>, Error> {
-    let fields = ["datastore", "hostname", "job-id", "media-pool", "type"]
-        .into_iter()
-        .map(Into::into)
-        .map(|name| MatchableField { name })
-        .collect();
+    let fields = [
+        "datastore",
+        "host-id",
+        "hostname",
+        "job-id",
+        "media-pool",
+        "type",
+    ]
+    .into_iter()
+    .map(Into::into)
+    .map(|name| MatchableField { name })
+    .collect();
 
     Ok(fields)
 }
@@ -114,7 +123,7 @@ pub fn get_fields() -> Result<Vec<MatchableField>, Error> {
 /// List all known, matchable metadata field values.
 pub fn get_values(
     param: Value,
-    _info: &ApiMethod,
+    info: &ApiMethod,
     rpcenv: &mut dyn RpcEnvironment,
 ) -> Result<Vec<MatchableValue>, Error> {
     let mut values = Vec::new();
@@ -136,6 +145,21 @@ pub fn get_values(
             field: "media-pool".into(),
             value: pool.name.clone(),
             comment: None,
+        });
+    }
+
+    for host in list_hosts(param.clone(), info, rpcenv)? {
+        values.push(MatchableValue {
+            field: "host-id".into(),
+            value: host.name,
+            comment: host.comment,
+        });
+    }
+    for job in list_host_backup_jobs(None, rpcenv)? {
+        values.push(MatchableValue {
+            field: "job-id".into(),
+            value: job.id,
+            comment: job.comment,
         });
     }
 
@@ -185,6 +209,7 @@ pub fn get_values(
     for ty in [
         "acme",
         "gc",
+        "host-backup-overdue",
         "package-updates",
         "prune",
         "sync",

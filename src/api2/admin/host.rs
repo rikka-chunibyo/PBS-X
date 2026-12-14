@@ -270,7 +270,11 @@ pub async fn list_host_snapshots(
 }
 
 fn host_device_namespace(host: &str) -> Result<BackupNamespace, Error> {
-    // Host IDs are ASCII safe IDs; use the same 32-character components as Android/the job form.
+    // Keep the legacy split unless it would start a component with punctuation.
+    // The complete ASCII host ID is itself a valid namespace component.
+    if matches!(host.as_bytes().get(32), Some(b'.' | b'-')) {
+        return format!("devices/{host}").parse();
+    }
     let parts: Vec<&str> = host
         .as_bytes()
         .chunks(32)
@@ -553,6 +557,17 @@ mod host_history_tests {
         assert!(host_backup_matches(
             host, &device_ns, &device_ns, "photos", &owner, None
         ));
+    }
+
+    #[test]
+    fn device_namespace_preserves_punctuation_at_split() {
+        for tail in ["-", ".", "-".repeat(32).as_str(), ".Mixed_Case"] {
+            let host = format!("{}{tail}", "a".repeat(32));
+            assert_eq!(
+                host_device_namespace(&host).unwrap().to_string(),
+                format!("devices/{host}")
+            );
+        }
     }
 
     #[test]

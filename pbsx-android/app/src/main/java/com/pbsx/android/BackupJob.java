@@ -247,16 +247,17 @@ final class BackupJob {
         job.namespace = values.getString("default_namespace");
         return job;
       }
-      String device = values.getString("host_id");
-      // PBS namespace components are limited to 32 characters; preserve the
-      // full device ID without a collision-prone truncated name.
-      job.namespace =
-          "devices/"
-              + (device.length() > 32
-                  ? device.substring(0, 32) + "/" + device.substring(32)
-                  : device);
+      job.namespace = deviceNamespace(values.getString("host_id"));
     }
     return job;
+  }
+
+  static String deviceNamespace(String device) {
+    // Keep existing defaults unless the split would start a component with punctuation.
+    if (device.length() <= 32 || device.charAt(32) == '.' || device.charAt(32) == '-') {
+      return "devices/" + device;
+    }
+    return "devices/" + device.substring(0, 32) + "/" + device.substring(32);
   }
 
   String schedule() {

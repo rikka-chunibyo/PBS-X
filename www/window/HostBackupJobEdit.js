@@ -21,7 +21,10 @@ Ext.define('PBS.window.HostBackupJobEdit', {
 	return {
 	    host: initialConfig.host,
 	    isCreate: me.isCreate,
-	    namespace: me.isCreate ? 'devices/' + initialConfig.host.match(/.{1,32}/g).join('/') : undefined,
+	    // Preserve the legacy split only where the next component can start.
+	    namespace: me.isCreate
+		? 'devices/' + initialConfig.host.replace(/^(.{32})(?=[A-Za-z0-9_])/, '$1/')
+		: undefined,
 	};
     },
 
